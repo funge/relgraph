@@ -50,9 +50,9 @@ Tupper's own program, GrafEq, has been doing this since the 1990s. many of relgr
 
 relgraph is an independent implementation of these ideas for modern platforms, written with help from coding agents like Codex and Dot. relgraph is not affiliated with or endorsed by Tupper or GrafEq. any errors in relgraph are our own.
 
-## numeric library
+## reusable library
 
-this repository contains relgraph's numeric core: four C modules for binary64 interval operations. the app, parser and complete graph renderer live in a separate repository for now. over time, the plan is to open source everything except for app-specific elements such as the UI.
+this repository contains relgraph's numeric core, formula parser, interval evaluation and headless progressive renderer. the same production engine can run independently of the app; app-specific UI, editor, catalog selection and platform packaging remain outside the library. the experimental interfaces are described in the [standalone renderer instructions](docs/production-renderer.md).
 
 see [building](docs/building.md), the [numeric contract](docs/numeric-contract.md)
 and [dependency notices](notices/README.md).
