@@ -32,6 +32,7 @@ class RayCacheTests(unittest.TestCase):
             for threshold in (Fraction(1), Fraction(4, 3)):
                 plan = (threshold, directions)
                 cache = _GcdRayCandidateCache(x, y, Ops(), plan)
+                cache.storage.max_entries = 1  # Force eviction across original blocks.
                 for row in range(size):
                     for col in range(size):
                         tile = _Region(col, col + 1, row, row + 1)
@@ -42,6 +43,35 @@ class RayCacheTests(unittest.TestCase):
                             bounds, x, y, Ops(), plan, tile, candidate_cache=cache
                         )
                         self.assertEqual(actual, expected)
+                        # Independent exact rational cell/ray feasibility, not a
+                        # rounded interval or the implementation's box helper.
+                        axes = (
+                            (Fraction(2 * col, size), Fraction(2 * (col + 1), size)),
+                            (Fraction(2 * row, size), Fraction(2 * (row + 1), size)),
+                        )
+                        possible = False
+                        for m, n in directions:
+                            lower, upper = threshold, None
+                            for coefficient, (lo, hi) in zip((m, n), axes):
+                                if coefficient == 0:
+                                    if not lo <= 0 <= hi:
+                                        break
+                                else:
+                                    lower = max(lower, lo / coefficient)
+                                    upper = (
+                                        hi / coefficient
+                                        if upper is None
+                                        else min(upper, hi / coefficient)
+                                    )
+                            else:
+                                possible |= (
+                                    upper is not None
+                                    and upper >= lower
+                                    and upper > threshold
+                                )
+                        if actual[0] != 2:
+                            self.assertEqual(actual[0] == 1, possible)
+
                 with self.assertRaises(ValueError):
                     _gcd_primitive_ray_region_states(
                         bounds,
