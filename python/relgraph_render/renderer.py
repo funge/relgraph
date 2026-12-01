@@ -118,6 +118,7 @@ from relgraph_render._engine.proofs.guarded_gcd_rays import (
     _guarded_gcd_ray_formula_state,
 )
 from relgraph_render._engine.rendering.gcd_raster import (
+    _GcdRayCandidateCache,
     _gcd_primitive_ray_region_states,
 )
 from relgraph_render._engine.proofs.gcd_rays import _gcd_x_one_formula_state
@@ -362,6 +363,7 @@ class ProgressiveRenderer:
             is not None
         )
         self._gcd_ray_plan: tuple[Fraction, tuple[tuple[int, int], ...]] | None = None
+        self._gcd_ray_candidate_cache = None
         self._guarded_gcd_ray_plan_checked = False
         self._guarded_gcd_ray_plan: _GuardedGCDRayPlan | None = None
         self._explicit_expression = (
@@ -2354,8 +2356,13 @@ class ProgressiveRenderer:
                 self._gcd_ray_plan = _gcd_primitive_ray_plan(self.formula, self.bounds)
                 if self._gcd_ray_plan is None:
                     self._gcd_primitive_ray_raster_pending = False
+                    self._gcd_ray_candidate_cache = None
                     return 0
 
+            if self._gcd_ray_candidate_cache is None:
+                self._gcd_ray_candidate_cache = _GcdRayCandidateCache(
+                    self._x_edges, self._y_edges, self.ops, self._gcd_ray_plan
+                )
             # The ordinary region queue owns exactly the untested pixels. Peel
             # off a rectangle along pixel boundaries (Tupper 4.4.1); keep at most
             # a partial row and the full rows below it, never a whole hidden mask.
@@ -2379,6 +2386,7 @@ class ProgressiveRenderer:
                 self.ops,
                 self._gcd_ray_plan,
                 tile,
+                candidate_cache=self._gcd_ray_candidate_cache,
             )
             # No ownership or counters change until the tile proof returns.
             self._pending_regions.popleft()
@@ -2440,6 +2448,7 @@ class ProgressiveRenderer:
                 self._record_clearance("gcd_primitive_ray_raster", None, cleared_absent)
             if not self._pending_regions:
                 self._gcd_primitive_ray_raster_pending = False
+                self._gcd_ray_candidate_cache = None
                 self._gcd_ray_plan = None
                 self._passes += 1
             return len(states)

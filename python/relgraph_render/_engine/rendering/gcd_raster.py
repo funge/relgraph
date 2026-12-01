@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from fractions import Fraction
+from relgraph_render._engine.bounded_cache import BoundedCache
 from relgraph_render._engine.intervals.logic import Ternary
 from relgraph_render._engine.formulas.model import _Formula
 from relgraph_render._engine.evaluation.context import _IntervalOps
@@ -13,6 +14,39 @@ from relgraph_render._engine.proofs.gcd_rays import _gcd_primitive_ray_plan
 from relgraph_render._engine.proofs.gcd_rays import _primitive_ray_intersects_box
 
 
+class _GcdRayCandidateCache:
+    """Candidates for enclosing original-grid blocks, never cell truth values.
+
+    Tupper 4.2.4–4.2.5: exclusion uses the outer box. A direction missing
+    an enclosing outer block cannot meet any contained original closed cell.
+    The existing per-cell inner witness and outer exclusion tests still run.
+    Each instance belongs to one immutable session lattice and ray plan.
+    """
+
+    def __init__(self, x_edges, y_edges, ops, plan):
+        self.x_edges, self.y_edges = x_edges, y_edges
+        self.ops, self.plan = ops, plan
+        self.storage = BoundedCache(max_entries=256, max_weight=16384)
+
+    def candidates(self, region):
+        x0, y0 = region.x0 // 16 * 16, region.y0 // 16 * 16
+        x1 = min(len(self.x_edges) - 1, (region.x1 + 15) // 16 * 16)
+        y1 = min(len(self.y_edges) - 1, (region.y1 + 15) // 16 * 16)
+        key = (x0, x1, y0, y1)
+        result = self.storage.get(key)
+        if result is None:
+            threshold, directions = self.plan
+            x = self.ops.make(self.x_edges[x0][0], self.x_edges[x1][1])
+            y = self.ops.make(self.y_edges[y0][0], self.y_edges[y1][1])
+            result = tuple(
+                (m, n)
+                for m, n in directions
+                if _primitive_ray_intersects_box(x, y, threshold, m, n)
+            )
+            self.storage.put(key, result, weight=1 + len(result))
+        return result
+
+
 def _gcd_primitive_ray_region_states(
     bounds: tuple[float, float, float, float],
     x_edges: tuple[tuple[float, float], ...],
@@ -20,11 +54,21 @@ def _gcd_primitive_ray_region_states(
     ops: _IntervalOps,
     plan: tuple[Fraction, tuple[tuple[int, int], ...]],
     region: _Region,
+    *,
+    candidate_cache: _GcdRayCandidateCache | None = None,
 ) -> bytes:
     # Use the original grid, not a new grid interpolated between rounded tile
     # endpoints. Outer boxes exclude solutions; only contained inners witness
     # them (Tupper 4.2.4-4.2.5). The ray proof is unchanged by tiling.
     threshold, directions = plan
+    if candidate_cache is not None:
+        if (
+            candidate_cache.x_edges is not x_edges
+            or candidate_cache.y_edges is not y_edges
+            or candidate_cache.plan is not plan
+        ):
+            raise ValueError("ray cache belongs to a different lattice or plan")
+        directions = candidate_cache.candidates(region)
     # Reuse the exact box test to omit rays missing the entire outer tile.
     # Testing the inner tile here would wrongly discard boundary solutions.
     tile_x = ops.make(x_edges[region.x0][0], x_edges[region.x1][1])
