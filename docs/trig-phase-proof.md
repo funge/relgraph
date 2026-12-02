@@ -19,6 +19,14 @@ Tupper, *Reliable Two-Dimensional Graphing Methods for Mathematical
 Formulae with Two Free Variables* (2001), §10. The trig rewrite is a
 separate algebraic reduction, not a claim about GrafEq's implementation.
 
+Only the targets surviving the box check request corner evaluations.
+Each root evaluates its dependency closure using the same directed
+operations as the whole-box evaluator. Corner subexpressions are
+reused within the session using a bounded cache keyed by the exact
+inward coordinates. Evaluation stops at the first strict sign pair.
+Invalid values cannot supply signs; no signs are combined across
+different roots or target brackets.
+
 Admission requires a finite enclosure for every intermediate operation,
 including a nonnegative enclosure for each square root. Unsupported
 operations, partial domains, oversized grids and wide target ranges

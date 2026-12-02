@@ -125,12 +125,25 @@ class _TrigPhaseProof:
         self._ops = ops
         self._roots = program.roots
         self._instructions = program.instructions[2:]
+        self._steps = tuple(
+            (i, op, a, b) for i, (op, a, b) in enumerate(self._instructions, 2)
+        )
         self._constants = {
             a: ops.point(a) for op, a, _ in self._instructions if op == "constant"
         }
         self._binary = {"add": ops.add, "sub": ops.sub, "mul": ops.mul}
         self._unary = {"neg": ops.neg, "sin": ops.sin, "cos": ops.cos, "sqrt": ops.sqrt}
-        self._point = lru_cache(maxsize=2048)(self._point_uncached)
+        dependencies = [0, 0]
+        for i, op, a, b in self._steps:
+            deps = 0 if op == "constant" else dependencies[a]
+            if op in self._binary:
+                deps |= dependencies[b]
+            dependencies.append(deps | (1 << i))
+        self._root_steps = tuple(
+            tuple(step for step in self._steps if dependencies[root] & (1 << step[0]))
+            for root, _ in self._roots
+        )
+        self._point_slots = lru_cache(maxsize=2048)(self._new_point_slots)
         self._scope: (
             tuple[
                 float,
@@ -164,9 +177,21 @@ class _TrigPhaseProof:
         return True
 
     def _eval(self, x: _CInterval, y: _CInterval) -> tuple[_CInterval, ...] | None:
+        values = [x, y] + [x] * len(self._steps)
+        if not self._execute(values, self._steps):
+            return None
+        return tuple(values[index] for index, _ in self._roots)
+
+    def _execute(
+        self,
+        values: list[_CInterval],
+        steps: tuple[tuple[int, str, int, int], ...],
+        ready: set[int] | None = None,
+    ) -> bool:
         ops = self._ops
-        values = [x, y]
-        for op, a, b in self._instructions:
+        for i, op, a, b in steps:
+            if ready is not None and i in ready:
+                continue
             if op == "constant":
                 value = self._constants[a]
             elif op in self._binary:
@@ -180,19 +205,52 @@ class _TrigPhaseProof:
                     value = ops.make(ops.mul(inner, inner).lo, ops.mul(outer, outer).hi)
                 else:
                     if op == "sqrt" and arg.lo < 0:
-                        return None
+                        return False
                     value = self._unary[op](arg)
             if (
                 not math.isfinite(value.lo)
                 or not math.isfinite(value.hi)
                 or value.lo > value.hi
             ):
-                return None
-            values.append(value)
-        return tuple(values[index] for index, _ in self._roots)
+                return False
+            values[i] = value
+            if ready is not None:
+                ready.add(i)
+        return True
 
-    def _point_uncached(self, x: float, y: float) -> tuple[_CInterval, ...] | None:
-        return self._eval(self._ops.point(x), self._ops.point(y))
+    def _new_point_slots(
+        self, x: float, y: float
+    ) -> tuple[list[_CInterval], set[int]]:
+        a, b = self._ops.point(x), self._ops.point(y)
+        return [a, b] + [a] * len(self._steps), set()
+
+    def _witness(
+        self,
+        targets: list[tuple[int, _CInterval]],
+        witness_x: _CInterval,
+        witness_y: _CInterval,
+    ) -> Ternary:
+        # Exact inward coordinates, not pixel/edge indices: neighboring
+        # cells can have distinct representable endpoints on the same edge.
+        corners = tuple(
+            self._point_slots(a, b)
+            for a in (witness_x.lo, witness_x.hi)
+            for b in (witness_y.lo, witness_y.hi)
+        )
+        for index, target in targets:
+            root, _ = self._roots[index]
+            steps = self._root_steps[index]
+            below = above = False
+            for values, ready in corners:
+                if not self._execute(values, steps, ready):
+                    # Invalid arithmetic cannot supply a directed sign.
+                    continue
+                value = values[root]
+                below |= value.hi < target.lo
+                above |= value.lo > target.hi
+                if below and above:
+                    return Ternary.PRESENT
+        return Ternary.UNDECIDED
 
     def classify(
         self,
@@ -248,19 +306,7 @@ class _TrigPhaseProof:
             or not y.lo <= witness_y.lo <= witness_y.hi <= y.hi
         ):
             return Ternary.UNDECIDED
-        points = [
-            self._point(a, b)
-            for a in (witness_x.lo, witness_x.hi)
-            for b in (witness_y.lo, witness_y.hi)
-        ]
-        for i, target in targets:
-            if any(
-                point is not None and point[i].hi < target.lo for point in points
-            ) and any(
-                point is not None and point[i].lo > target.hi for point in points
-            ):
-                return Ternary.PRESENT
-        return Ternary.UNDECIDED
+        return self._witness(targets, witness_x, witness_y)
 
 
 def _target_indices(value: _CInterval, period: int) -> range | None:

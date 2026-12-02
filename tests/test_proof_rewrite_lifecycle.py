@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Bounded-session controls for the original-grid phase proof experiment."""
 
+import math
 import os
 from decimal import Decimal
 import unittest
 from threading import Event, Thread
+from unittest.mock import patch
 
 from relgraph_render.backend import PythonProgressiveSessionBackend
 from relgraph_render.contract import (
@@ -15,6 +17,7 @@ from relgraph_render.contract import (
     ProgressiveSessionScheduling,
     ProgressiveSessionState,
 )
+from relgraph_render._engine.intervals.logic import Ternary
 
 _WAVE = "abs(sin(sqrt(x^2+y^2)))=abs(cos(x))"
 
@@ -108,6 +111,70 @@ class PhaseLifecycleTests(unittest.TestCase):
         after = session.advance(ProgressiveSessionAdvance(1))
         self.assertEqual(after.state, ProgressiveSessionState.CANCELLED)
         self.assertEqual(after.raster, result[0].raster)
+
+    def test_selective_corners_match_full_evaluation_on_non_dyadic_edges(self):
+        session = self.make_session(
+            "sin(x)=cos(y) or sin(x^2+1)=cos(y^2+1) "
+            "or abs(sin(sqrt(x^2+y^2)))=abs(cos(x))"
+        )
+        proof = session._renderer._trig_phase_proof
+        self.assertIsNotNone(proof)
+        ops = proof._ops
+
+        def eager(targets, wx, wy):
+            points = [
+                proof._eval(ops.point(a), ops.point(b))
+                for a in (wx.lo, wx.hi)
+                for b in (wy.lo, wy.hi)
+            ]
+            for index, target in targets:
+                if any(
+                    p is not None and p[index].hi < target.lo for p in points
+                ) and any(
+                    p is not None and p[index].lo > target.hi for p in points
+                ):
+                    return Ternary.PRESENT
+            return Ternary.UNDECIDED
+
+        states = set()
+        for y in range(-7, 7):
+            for x in range(-11, 11):
+                a, b, c, d = x / 3, (x + 1) / 3, y / 2, (y + 1) / 2
+                xb, yb = ops.make(a, b), ops.make(c, d)
+                wx = ops.make(math.nextafter(a, b), math.nextafter(b, a))
+                wy = ops.make(math.nextafter(c, d), math.nextafter(d, c))
+                result = proof.classify(xb, yb, wx, wy)
+                with patch.object(proof, "_witness", eager):
+                    self.assertEqual(result, proof.classify(xb, yb, wx, wy))
+                states.add(result)
+        self.assertIn(Ternary.ABSENT, states)
+        self.assertIn(Ternary.PRESENT, states)
+        box = ops.make(0, 2)
+        one_point = ops.point(0.5)
+        self.assertEqual(proof.classify(box, box, one_point, one_point), Ternary.UNDECIDED)
+
+    def test_point_cache_uses_exact_coordinates_and_only_requested_nodes(self):
+        session = self.make_session("sin(x)=cos(y) or sin(x^2+1)=cos(y^2+1)")
+        proof = session._renderer._trig_phase_proof
+        self.assertIsNotNone(proof)
+        ops = proof._ops
+        x, y = 0.5, 0.25
+        delta = math.nextafter(x, math.inf)
+        near = proof._point_slots(delta, y)
+        values, ready = proof._point_slots(x, y)
+        self.assertIs(proof._point_slots(x, y)[0], values)
+        self.assertIsNot(near[0], values)
+        first_root, _ = proof._roots[0]
+        other_root, _ = proof._roots[-1]
+        proof._witness([(0, ops.pi_multiple(1, 2))], ops.point(x), ops.point(y))
+        self.assertIn(first_root, ready)
+        self.assertNotIn(other_root, ready)
+        self.assertEqual(values[first_root].lo, 0.25)
+        self.assertFalse(near[1])
+        for i in range(2050):
+            proof._point_slots(float(i), y)
+        self.assertEqual(proof._point_slots.cache_info().currsize, 2048)
+        self.assertIsNot(proof._point_slots(x, y)[0], values)
 
     def test_partial_domain_admission_keeps_original_traversal(self):
         session = self.make_session("sin(sqrt(x))=cos(y)")
