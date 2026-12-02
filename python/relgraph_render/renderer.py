@@ -133,6 +133,7 @@ from relgraph_render.waves import (
     refine_region_probe,
 )
 from relgraph_render._engine.proofs import core as _proofs
+from relgraph_render._engine.proofs.rewrites import _TrigPhaseProof, _compile_phase_program
 from relgraph_render._engine.proofs.removable_limits import (
     _recognized_isolated_removable_limit_points,
 )
@@ -350,6 +351,18 @@ class ProgressiveRenderer:
             record_periodic_sample_points=record_periodic_sample_points,
         )
         self.ops.configure_repeated_evaluation(self.formula)
+        self._trig_phase_proof: _TrigPhaseProof | None = None
+        # Qualify the first sweep only on interactive grids of bounded size.
+        # Larger grids retain the established region/pixel interleaving.
+        if preview and width * height <= 512 * 512:
+            trig_phase = _compile_phase_program(self.formula)
+            if trig_phase is not None:
+                phase_proof = _TrigPhaseProof(trig_phase, self.ops)
+                if phase_proof.prepare_scope(
+                    self.ops.make(self._x_edges[0][0], self._x_edges[-1][1]),
+                    self.ops.make(self._y_edges[0][0], self._y_edges[-1][1]),
+                ):
+                    self._trig_phase_proof = phase_proof
         self._formula_dependency = _formula_dependency(self.formula, self.ops)
         self._data = bytearray([Ternary.UNDECIDED] * (self.width * self.height))
         # Raw raster counts; removable-limit display overlays are applied at read time.
@@ -1129,6 +1142,13 @@ class ProgressiveRenderer:
                         state = _classify_negative_constant_base_exponential_box(
                             negative_base, x, y, x, y, self.ops, False
                         )
+                    elif (
+                        self._trig_phase_proof is not None
+                        and (phase_state := self._trig_phase_proof.classify(x, y))
+                        is not None
+                    ):
+                        # A coarse preview can publish only an exclusion.
+                        state = phase_state
                     else:
                         relation = _proofs._formula_relation(
                             self.formula, x, y, self.ops, preview=True
@@ -1584,7 +1604,12 @@ class ProgressiveRenderer:
                     or self._region_probes
                 )
                 and not self._defer_region_for_early_scan(),
-                boxes < max_boxes and bool(self._active_pixels),
+                boxes < max_boxes and bool(self._active_pixels)
+                and not (
+                    self._trig_phase_proof is not None
+                    and regions < max_regions
+                    and self._pending_regions
+                ),
             )
             choice = next(
                 (
@@ -2487,6 +2512,7 @@ class ProgressiveRenderer:
         def should_cut() -> bool:
             return bool(
                 self._next_regions
+                and self._trig_phase_proof is None
                 and self._zero_yield_region_wave_limit is not None
                 and self._consecutive_zero_yield_region_waves
                 >= self._zero_yield_region_wave_limit
@@ -2635,13 +2661,17 @@ class ProgressiveRenderer:
                         return
                     break
 
+        phase_first = self._trig_phase_proof is not None
         if region.is_pixel:
             x_interval, y_interval = self._region_intervals(region)
+            wx, wy = self._region_witness_intervals(region) if phase_first else (None, None)
             record_marker = self._classification_record_marker()
             state = self._classify_box(
                 x_interval,
                 y_interval,
-                allow_existence_proof=False,
+                allow_existence_proof=phase_first,
+                witness_x=wx,
+                witness_y=wy,
                 allow_mod_phase_section_absence=False,
                 profile_source="region_pixel",
                 trace_context=trace_context,
@@ -2680,7 +2710,7 @@ class ProgressiveRenderer:
                 self._record_classification_clearance(record_index, cleared)
             return
 
-        if self._try_early_cheap_region(region, trace_context):
+        if not phase_first and self._try_early_cheap_region(region, trace_context):
             return
 
         x_interval, y_interval = self._region_intervals(region)
@@ -2695,7 +2725,7 @@ class ProgressiveRenderer:
         )
         record_index = self._classification_record_since(record_marker)
         if state == Ternary.UNDECIDED:
-            if self._try_linear_polygon_region(region, trace_context):
+            if not phase_first and self._try_linear_polygon_region(region, trace_context):
                 return
             self._region_subdivisions += 1
             self._next_regions.extend(
@@ -3951,6 +3981,29 @@ class ProgressiveRenderer:
                 proof_y
             )
             can_prove_existence = allow_existence_proof and has_witness
+            if self._trig_phase_proof is not None:
+                state = self._trig_phase_proof.classify(
+                    x,
+                    y,
+                    proof_x if can_prove_existence and not whole_cover_preview else None,
+                    proof_y if can_prove_existence and not whole_cover_preview else None,
+                )
+                # On a miss, preserve normal subdivision and then queue
+                # unresolved original pixels for the rich fallback.
+                phase_region = profile_source in (
+                    "region", "region_pixel", "region_probe",
+                )
+                if phase_region and state is None:
+                    state = Ternary.UNDECIDED
+                if state in (Ternary.PRESENT, Ternary.ABSENT) or (
+                    state == Ternary.UNDECIDED
+                    and (whole_cover_preview or cheap_only or phase_region)
+                ):
+                    assert state is not None
+                    self._record_classification(state)
+                    proof_path = f"trig_phase_{state.name.lower()}"
+                    return state
+                state = None  # The ordinary rich classifier is the fallback.
             if whole_cover_preview:
                 relation = _proofs._formula_relation(
                     self.formula, x, y, self.ops, preview=True

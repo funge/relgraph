@@ -1,0 +1,276 @@
+# Copyright (c) 2026 John Funge
+# SPDX-License-Identifier: AGPL-3.0-only
+from __future__ import annotations
+import ast
+import math
+from bisect import bisect_left
+from dataclasses import dataclass
+from functools import lru_cache
+from ..evaluation.context import _IntervalOps
+from ..formulas.model import _Formula, _absolute_value_argument, _constant_integer
+from ..intervals.kernel import _CInterval
+from ..intervals.logic import Ternary
+
+# Adjacent binary64 values enclosing mathematical pi.
+_PI_LO = float.fromhex("0x1.921fb54442d18p+1")
+_PI_HI = float.fromhex("0x1.921fb54442d19p+1")
+
+
+def _call(node: ast.AST, name: str) -> ast.expr | None:
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == name
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        return node.args[0]
+    return None
+
+
+def _trig_args(
+    left: ast.expr, right: ast.expr
+) -> tuple[ast.expr, ast.expr, int] | None:
+    """Reduce equality to A±B = pi/2 (mod 2pi, or pi for absolute values)."""
+    abs_left, abs_right = map(_absolute_value_argument, (left, right))
+    period = 2
+    if abs_left is not None and abs_right is not None:
+        left, right, period = abs_left, abs_right, 1
+    for sine, cosine in ((left, right), (right, left)):
+        a, b = _call(sine, "sin"), _call(cosine, "cos")
+        if a is not None and b is not None:
+            return a, b, period
+    return None
+
+
+class _Decline(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class _PhaseProgram:
+    instructions: tuple[tuple[str, int, int], ...]
+    roots: tuple[tuple[int, int], ...]
+
+
+def _compile_phase_program(formula: _Formula) -> _PhaseProgram | None:
+    if not 0 < len(formula.alternatives) <= 32:
+        return None
+    instructions = [("x", 0, 0), ("y", 0, 0)]
+    interned = {instruction: i for i, instruction in enumerate(instructions)}
+
+    def intern(op: str, a: int, b: int = 0) -> int:
+        key = op, a, b
+        previous = interned.get(key)
+        if previous is not None:
+            return previous
+        if len(instructions) >= 128:
+            raise _Decline
+        index = len(instructions)
+        instructions.append(key)
+        interned[key] = index
+        return index
+
+    def compile_expr(node: ast.expr, depth: int = 0) -> int:
+        if depth >= 128:
+            raise _Decline
+        if isinstance(node, ast.Name) and node.id in ("x", "y"):
+            return int(node.id == "y")
+        if isinstance(node, ast.Constant):
+            integer = _constant_integer(node)
+            if integer is not None and abs(integer) <= 2**53:
+                return intern("constant", integer)
+            raise _Decline
+        if isinstance(node, ast.UnaryOp):
+            arg = compile_expr(node.operand, depth + 1)
+            if isinstance(node.op, ast.UAdd):
+                return arg
+            if isinstance(node.op, ast.USub):
+                return intern("neg", arg)
+        if isinstance(node, ast.BinOp):
+            a = compile_expr(node.left, depth + 1)
+            if isinstance(node.op, ast.Pow) and _constant_integer(node.right) == 2:
+                return intern("square", a)
+            b = compile_expr(node.right, depth + 1)
+            for kind, op in ((ast.Add, "add"), (ast.Sub, "sub"), (ast.Mult, "mul")):
+                if isinstance(node.op, kind):
+                    return intern(op, a, b)
+        for op in ("sin", "cos", "sqrt"):
+            arg_node = _call(node, op)
+            if arg_node is not None:
+                return intern(op, compile_expr(arg_node, depth + 1))
+        raise _Decline
+
+    roots = {}
+    try:
+        for alternative in formula.alternatives:
+            if len(alternative) != 1 or alternative[0].operator not in ("=", "=="):
+                return None
+            pair = _trig_args(alternative[0].left, alternative[0].right)
+            if pair is None:
+                return None
+            a, b, period = pair
+            i, j = compile_expr(a), compile_expr(b)
+            roots[intern("sub", i, j), period] = None
+            roots[intern("add", i, j), period] = None
+    except _Decline:
+        return None
+    return _PhaseProgram(tuple(instructions), tuple(roots))
+
+
+class _TrigPhaseProof:
+    """Share every unique node per box. Admit pure finite branch predicates only."""
+
+    def __init__(self, program: _PhaseProgram, ops: _IntervalOps) -> None:
+        self._ops = ops
+        self._roots = program.roots
+        self._instructions = program.instructions[2:]
+        self._constants = {
+            a: ops.point(a) for op, a, _ in self._instructions if op == "constant"
+        }
+        self._binary = {"add": ops.add, "sub": ops.sub, "mul": ops.mul}
+        self._unary = {"neg": ops.neg, "sin": ops.sin, "cos": ops.cos, "sqrt": ops.sqrt}
+        self._point = lru_cache(maxsize=2048)(self._point_uncached)
+        self._scope: (
+            tuple[
+                float,
+                float,
+                float,
+                float,
+                tuple[tuple[tuple[float, ...], tuple[_CInterval, ...]], ...],
+            ]
+            | None
+        ) = None
+
+    def prepare_scope(self, x: _CInterval, y: _CInterval) -> bool:
+        """Admit a finite rectangle and cache its small target catalogs.
+
+        A target outside the enclosing rectangle's phase range cannot occur
+        in a contained cell; a classifier called elsewhere uses a fresh range.
+        """
+        phases = self._eval(x, y)
+        if phases is None:
+            return False
+        catalogs = []
+        for (_, period), value in zip(self._roots, phases, strict=True):
+            indices = _target_indices(value, period)
+            if indices is None:
+                return False
+            targets = tuple(
+                self._ops.pi_multiple(2 * period * k + 1, 2) for k in indices
+            )
+            catalogs.append((tuple(t.hi for t in targets), targets))
+        self._scope = (x.lo, x.hi, y.lo, y.hi, tuple(catalogs))
+        return True
+
+    def _eval(self, x: _CInterval, y: _CInterval) -> tuple[_CInterval, ...] | None:
+        ops = self._ops
+        values = [x, y]
+        for op, a, b in self._instructions:
+            if op == "constant":
+                value = self._constants[a]
+            elif op in self._binary:
+                value = self._binary[op](values[a], values[b])
+            else:
+                arg = values[a]
+                if op == "square":
+                    lo, hi = arg.lo, arg.hi
+                    outer = ops.point(max(abs(lo), abs(hi)))
+                    inner = ops.point(min(abs(lo), abs(hi)) if lo * hi > 0 else 0)
+                    value = ops.make(ops.mul(inner, inner).lo, ops.mul(outer, outer).hi)
+                else:
+                    if op == "sqrt" and arg.lo < 0:
+                        return None
+                    value = self._unary[op](arg)
+            if (
+                not math.isfinite(value.lo)
+                or not math.isfinite(value.hi)
+                or value.lo > value.hi
+            ):
+                return None
+            values.append(value)
+        return tuple(values[index] for index, _ in self._roots)
+
+    def _point_uncached(self, x: float, y: float) -> tuple[_CInterval, ...] | None:
+        return self._eval(self._ops.point(x), self._ops.point(y))
+
+    def classify(
+        self,
+        x: _CInterval,
+        y: _CInterval,
+        witness_x: _CInterval | None = None,
+        witness_y: _CInterval | None = None,
+    ) -> Ternary | None:
+        if not (
+            math.isfinite(x.lo)
+            and math.isfinite(x.hi)
+            and x.lo <= x.hi
+            and math.isfinite(y.lo)
+            and math.isfinite(y.hi)
+            and y.lo <= y.hi
+        ):
+            return None
+        phases = self._eval(x, y)
+        if phases is None:
+            return None
+        targets = []
+        scope = self._scope
+        if (
+            scope is not None
+            and scope[0] <= x.lo <= x.hi <= scope[1]
+            and scope[2] <= y.lo <= y.hi <= scope[3]
+        ):
+            for index, (value, (highs, catalog)) in enumerate(
+                zip(phases, scope[4], strict=True)
+            ):
+                start = bisect_left(highs, value.lo)
+                for target in catalog[start:]:
+                    if target.lo > value.hi:
+                        break
+                    targets.append((index, target))
+        else:
+            for i, ((_, period), value) in enumerate(
+                zip(self._roots, phases, strict=True)
+            ):
+                indices = _target_indices(value, period)
+                if indices is None:
+                    return None
+                for k in indices:
+                    target = self._ops.pi_multiple(2 * period * k + 1, 2)
+                    if target.lo <= value.hi and value.lo <= target.hi:
+                        targets.append((i, target))
+        if not targets:
+            return Ternary.ABSENT
+        if (
+            witness_x is None
+            or witness_y is None
+            or not x.lo <= witness_x.lo <= witness_x.hi <= x.hi
+            or not y.lo <= witness_y.lo <= witness_y.hi <= y.hi
+        ):
+            return Ternary.UNDECIDED
+        points = [
+            self._point(a, b)
+            for a in (witness_x.lo, witness_x.hi)
+            for b in (witness_y.lo, witness_y.hi)
+        ]
+        for i, target in targets:
+            if any(
+                point is not None and point[i].hi < target.lo for point in points
+            ) and any(
+                point is not None and point[i].lo > target.hi for point in points
+            ):
+                return Ternary.PRESENT
+        return Ternary.UNDECIDED
+
+
+def _target_indices(value: _CInterval, period: int) -> range | None:
+    """Enclose the lattice index using directed quotient/subtraction bounds."""
+    if max(abs(value.lo), abs(value.hi)) > 2**20:
+        return None
+    lo = math.nextafter(value.lo / (_PI_HI if value.lo >= 0 else _PI_LO), -math.inf)
+    hi = math.nextafter(value.hi / (_PI_LO if value.hi >= 0 else _PI_HI), math.inf)
+    first = math.ceil(math.nextafter(lo - 0.5, -math.inf) / period)
+    last = math.floor(math.nextafter(hi - 0.5, math.inf) / period)
+    if last - first + 1 > 24:
+        return None
+    return range(first, last + 1)
