@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import math
+from dataclasses import replace
 from typing import Callable
 
 from .contract import (
@@ -13,6 +15,10 @@ from .contract import (
 )
 from relgraph_render.session import _PythonRendererSession as _PythonRendererSession
 from .renderer import ProgressiveRenderer
+from .reflected_session import _ReflectedSession
+from ._engine.formulas.reflection import _reflection_axes
+from ._engine.rendering.reflection import _SignReflection
+from ._engine.rendering.display_modes import UNDEFINED_POINT_MODE_STRICT
 from relgraph_parser import normalize_formula
 
 
@@ -32,10 +38,36 @@ class PythonProgressiveSessionBackend:
 
     def create_interactive(
         self, request: ProgressiveSessionRequest, *, control: Callable[[], None]
-    ) -> _PythonRendererSession:
+    ) -> _PythonRendererSession | _ReflectedSession:
         """Explicit Python extension; neutral backend protocol is unchanged."""
         if request.scheduling is not ProgressiveSessionScheduling.PREVIEW_THEN_REFINE:
             raise ValueError("Interactive creation requires preview_then_refine")
+        # Only exact subdivision of an existing grid: zero must be an original
+        # edge. The reduced side has half the span AND half the cells.
+        if (
+            request.undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
+            and request.width * request.height <= 512 * 512
+            and len(request.source) <= 2048
+            and all(math.isfinite(v) for v in request.bounds)
+        ):
+            left, right, bottom, top = request.bounds
+            x_ok = left == -right and right > 0 and request.width % 2 == 0
+            y_ok = bottom == -top and top > 0 and request.height % 2 == 0
+            if x_ok or y_ok:
+                axes = _reflection_axes(request.source)
+                rx, ry = x_ok and "x" in axes, y_ok and "y" in axes
+                if rx or ry:
+                    mapping = _SignReflection(request.width, request.height, rx, ry)
+                    inner = self.create(
+                        replace(
+                            request,
+                            bounds=(0.0 if rx else left, right, 0.0 if ry else bottom, top),
+                            width=request.width // 2 if rx else request.width,
+                            height=request.height // 2 if ry else request.height,
+                        ),
+                        control=control,
+                    )
+                    return _ReflectedSession(inner, request, mapping)
         return self.create(request, control=control)
 
     def create(
