@@ -64,6 +64,52 @@ class ProductionRendererTests(unittest.TestCase):
             digest, "53c01d5bc2f4a15c80c78ebea35c8998f6e9206cdf12223c03c618c908d4e6db"
         )
 
+    def test_bounded_singleton_failure_does_not_repeat_on_same_box(self):
+        from unittest.mock import patch
+        from relgraph_render._engine.evaluation import linear_pieces as pieces
+        from relgraph_render._engine.intervals.core import _BOOL_MAYBE
+        from relgraph_render._engine.formulas.model import parse_formula
+
+        renderer = ProgressiveRenderer(
+            "sqrt(abs(x+y))=sin(x)+cos(y)", width=16, height=16,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        ops = renderer.ops
+        for source, box, decline in (
+            ("sqrt(abs(x+y))=sin(x)+cos(y)", (-2, -1.5, 1, 1.5), "mixed_unary_domain"),
+            ("sqrt(abs(x+y))=sin(x)+cos(y)", (-1, -.5, -2, -1.5), "numeric_bounds"),
+            ("sqrt(abs(x*y))=1/2", (0, .5, 0, .5), "polynomial_primitive_chart"),
+        ):
+            with self.subTest(decline=decline):
+                r = parse_formula(source).alternatives[0][0]
+                x, y = ops.make(*box[:2]), ops.make(*box[2:])
+                receipt = []
+                value = pieces._linear_piece_refinement(
+                    r, x, y, ops, True, _BOOL_MAYBE, receipt,
+                )
+                self.assertEqual((value.lo, value.hi), (0, 1))
+                self.assertEqual([item.decline for item in receipt], [decline])
+                self.assertFalse(pieces._linear_piece_alternative_is_absent((r,), x, y, ops))
+                with patch.object(
+                    pieces, "_linear_piece_attempt", wraps=pieces._linear_piece_attempt
+                ) as build:
+                    self.assertFalse(pieces._linear_piece_alternative_is_absent(
+                        (r,), x, y, ops, receipt=receipt,
+                    ))
+                    self.assertEqual(build.call_count, 0)
+                    self.assertFalse(pieces._linear_piece_alternative_is_absent(
+                        (r,), x, y, ops, receipt=receipt,
+                    ))
+                    self.assertEqual(build.call_count, 1)
+                pieces._linear_piece_refinement(r, x, y, ops, True, _BOOL_MAYBE, receipt)
+                with patch.object(
+                    pieces, "_linear_piece_attempt", wraps=pieces._linear_piece_attempt
+                ) as build:
+                    pieces._linear_piece_alternative_is_absent(
+                        (r,), ops.make(x.lo, x.hi + .125), y, ops, receipt=receipt,
+                    )
+                    self.assertEqual(build.call_count, 1)
+
     def test_circle_mask_against_exact_cell_geometry(self):
         renderer = ProgressiveRenderer(
             "x*x+y*y = 1",

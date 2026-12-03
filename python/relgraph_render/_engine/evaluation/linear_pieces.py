@@ -4322,9 +4322,18 @@ def _linear_piece_relation_rows(
     return rows
 
 
+# A singleton alternative runs the same original/retained row builders
+# without a join. These bounded, deterministic failures cannot benefit from
+# a second fresh attempt on the identical relation and extent.
+_SINGLETON_REPEAT_DECLINES = frozenset({
+    "mixed_unary_domain", "numeric_bounds", "polynomial_operations",
+    "polynomial_primitive_chart",
+})
+
+
 @dataclass(frozen=True)
 class _LinearPieceNonabsence:
-    """Single-use evidence owned by one alternative-relation call, never a proof."""
+    """A local completed attempt, never a truth decision."""
 
     relation: _Relation
     roots: tuple[ast.AST, ast.AST]
@@ -4333,6 +4342,7 @@ class _LinearPieceNonabsence:
     extent: tuple[str, str, str, str]
     ops: _IntervalOps
     attempt: _LinearPieceAttempt
+    decline: str | None = None
 
 
 def _linear_piece_reuse_nonabsence(
@@ -4358,7 +4368,13 @@ def _linear_piece_reuse_nonabsence(
         and ops is evidence.ops
         and (float(x.lo).hex(), float(x.hi).hex(), float(y.lo).hex(), float(y.hi).hex())
         == evidence.extent
-        and _linear_piece_active(evidence.attempt)
+        and (
+            _linear_piece_active(evidence.attempt)
+            if evidence.decline is None
+            else evidence.decline in _SINGLETON_REPEAT_DECLINES
+            and not _linear_piece_active(evidence.attempt)
+            and evidence.attempt.decline_reason == evidence.decline
+        )
         and _linear_piece_source_fits(roots)
         and tuple(_expression_cache_key_uncached(root) for root in roots)
         == evidence.sources
@@ -4465,6 +4481,18 @@ def _linear_piece_refinement(
             return comparison
     rows = _linear_piece_relation_rows(attempt, relation)
     if rows is None or attempt.decline_reason is not None:
+        decline = attempt.decline_reason
+        if (
+            receipt is not None
+            and sources is not None
+            and extent is not None
+            and decline in _SINGLETON_REPEAT_DECLINES
+        ):
+            receipt.append(
+                _LinearPieceNonabsence(
+                    relation, roots, operator, sources, extent, ops, attempt, decline
+                )
+            )
         return comparison
     if all(_bool_is_false(row.comparison) for row in rows):
         return _BOOL_FALSE
