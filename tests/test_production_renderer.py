@@ -56,6 +56,28 @@ def capture(library):
 @unittest.skipUnless(
     os.environ.get("RELGRAPH_TEST_LIBRARY"), "explicit public kernel required"
 )
+class AxisCoverAdmissionTests(unittest.TestCase):
+    def test_no_axis_in_first_eight_short_circuits_tree_scan(self):
+        from unittest.mock import patch
+
+        from relgraph_render._engine.formulas.model import parse_formula
+        from relgraph_render._engine.proofs import core
+
+        diagonal = parse_formula("x+y<1/3").constraints[0]
+        nonlinear = parse_formula("sin(x)+y<1/3").constraints[0]
+        axis_x = parse_formula("x<1/3").constraints[0]
+        axis_y = parse_formula("y<1/3").constraints[0]
+        with patch.object(core.ast, "iter_child_nodes", side_effect=AssertionError):
+            self.assertFalse(core._bounded_axis_partition_constraints((nonlinear,)))
+            self.assertFalse(
+                core._bounded_axis_partition_constraints((diagonal,) * 8 + (axis_x,))
+            )
+        for axis in (axis_x, axis_y):
+            self.assertTrue(
+                core._bounded_axis_partition_constraints((diagonal,) * 7 + (axis,))
+            )
+
+
 class ProductionRendererTests(unittest.TestCase):
     def test_bounded_production_snapshots_and_counters(self):
         data = capture(os.environ["RELGRAPH_TEST_LIBRARY"])

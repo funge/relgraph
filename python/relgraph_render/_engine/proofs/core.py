@@ -297,8 +297,16 @@ def _alternative_relation(
 
 
 def _bounded_axis_partition_constraints(constraints: tuple[_Relation, ...]) -> bool:
-    """Bound only the optional cover preflight, never ordinary evaluation."""
+    """Check whether the bounded optional nonbinary axis cover can run."""
     if len(constraints) > 16:
+        return False
+    # The cover tries only the first eight constraints, and needs exactly
+    # one nonzero coordinate coefficient. Avoid walking the whole formula
+    # on every box when none can supply an axis-aligned split.
+    if not any(
+        residual is not None and bool(residual[1]) != bool(residual[2])
+        for residual in (relation.exact_linear_residual for relation in constraints[:8])
+    ):
         return False
     pending: list[ast.AST] = [
         node for relation in constraints for node in (relation.left, relation.right)
