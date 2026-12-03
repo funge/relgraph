@@ -88,6 +88,7 @@ def _formula_relation(
     allow_mod_phase_section_absence: bool = True,
     section_samples: _SectionSamples | None = None,
     preview: bool = False,
+    defer_optional_pieces: bool = False,
 ) -> _CBoolInterval:
     result = _BOOL_FALSE
     for alternative in self.alternatives:
@@ -103,6 +104,7 @@ def _formula_relation(
                 allow_mod_phase_section_absence=allow_mod_phase_section_absence,
                 section_samples=section_samples,
                 preview=preview,
+                defer_optional_pieces=defer_optional_pieces,
             ),
         )
         if _bool_is_true(result):
@@ -129,6 +131,7 @@ def _alternative_relation(
     allow_exact_axis_partition: bool = True,
     section_samples: _SectionSamples | None = None,
     preview: bool = False,
+    defer_optional_pieces: bool = False,
 ) -> _CBoolInterval:
     if preview:
         result = _BOOL_TRUE
@@ -160,6 +163,7 @@ def _alternative_relation(
                     allow_mod_phase_section_absence=allow_mod_phase_section_absence,
                     allow_exact_axis_partition=False,
                     section_samples=section_samples,
+                    defer_optional_pieces=defer_optional_pieces,
                 )
                 for sub_x, sub_y in partition
             )
@@ -189,6 +193,7 @@ def _alternative_relation(
                     allow_mod_phase_section_absence=allow_mod_phase_section_absence,
                     allow_exact_axis_partition=False,
                     section_samples=section_samples,
+                    defer_optional_pieces=defer_optional_pieces,
                 )
                 for sub_x, sub_y in partition
             )
@@ -245,6 +250,7 @@ def _alternative_relation(
                     allow_mod_phase_section_absence and not has_decimal_guard_cover
                 ),
                 piece_receipt=piece_receipt,
+                defer_optional_pieces=defer_optional_pieces,
             )
         result = _bool_and(
             result,
@@ -283,7 +289,7 @@ def _alternative_relation(
             # proper cover means no sharper conclusion.  Region subdivision
             # will retry on smaller boxes where a bounded cover may exist.
             return _BOOL_MAYBE
-    if not _bool_is_true(result) and _linear_piece_alternative_is_absent(
+    if not defer_optional_pieces and not _bool_is_true(result) and _linear_piece_alternative_is_absent(
         constraints, x, y, ops, receipt=piece_receipt
     ):
         return _BOOL_FALSE

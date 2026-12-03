@@ -99,3 +99,76 @@ class ProductionRendererTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RegionPieceAdmissionTests(unittest.TestCase):
+    def test_periodic_retry_and_full_success_reset(self):
+        from relgraph_render.renderer import Ternary, _RegionPieceAdmission
+
+        band = _RegionPieceAdmission()
+        for _ in range(8):
+            self.assertFalse(band.deferred)
+            band.observe(Ternary.UNDECIDED)
+        for _ in range(31):
+            self.assertTrue(band.deferred)
+            band.observe(Ternary.UNDECIDED)
+        self.assertFalse(band.deferred)
+        band.observe(Ternary.ABSENT)
+        self.assertEqual((band.misses, band.remaining), (0, 0))
+        for _ in range(7):
+            band.observe(Ternary.UNDECIDED)
+        self.assertFalse(band.deferred)
+
+
+@unittest.skipUnless(
+    os.environ.get("RELGRAPH_TEST_LIBRARY"), "explicit public kernel required"
+)
+class RegionPieceRendererTests(unittest.TestCase):
+    def make_renderer(self):
+        # Left-hand side is identically zero, but the optional piece proof is
+        # needed to certify this whole box before subdivisions.
+        return ProgressiveRenderer(
+            "(abs(x)+y)^2-abs(x)^2-2*abs(x)*y-y*y>1/16",
+            bounds=(-1, 1, -1, 1),
+            width=4,
+            height=4,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+            preview=True,
+        )
+
+    def test_deferring_a_useful_piece_only_yields_undecided(self):
+        from relgraph_render.renderer import Ternary
+
+        q = self.make_renderer()
+        for defer, expected in ((True, Ternary.UNDECIDED), (False, Ternary.ABSENT)):
+            with self.subTest(defer=defer):
+                x, y = q.ops.make(-1, 1), q.ops.make(-1, 1)
+                self.assertEqual(q._classify_box(
+                    x, y, allow_existence_proof=False,
+                    allow_mod_phase_section_absence=False,
+                    defer_optional_pieces=defer,
+                ), expected)
+
+    def test_scope_is_per_renderer_and_interruption_does_not_consume_it(self):
+        from unittest.mock import patch
+        from relgraph_render.contract import ProgressiveSessionInterrupted
+        from relgraph_render.renderer import Ternary, _Region
+
+        q = self.make_renderer()
+        other = self.make_renderer()
+        region = _Region(0, 4, 0, 4, 0)
+        band = q._region_piece_bands[0]
+        for _ in range(8):
+            band.observe(Ternary.UNDECIDED)
+        self.assertFalse(q._region_piece_bands[1].deferred)
+        self.assertFalse(other._region_piece_bands[0].deferred)
+        with (
+            patch.object(q, "_try_early_cheap_region", return_value=False),
+            patch.object(q, "_refine_axis_region", return_value=False),
+            patch.object(q, "_classify_box", side_effect=ProgressiveSessionInterrupted) as classify,
+        ):
+            with self.assertRaises(ProgressiveSessionInterrupted):
+                q._refine_region_inner(region, None)
+        self.assertTrue(classify.call_args.kwargs["defer_optional_pieces"])
+        self.assertEqual(band.remaining, 31)
+        self.assertEqual(q.snapshot().data.count(Ternary.UNDECIDED), 16)

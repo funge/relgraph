@@ -210,6 +210,7 @@ def _relation_relation(
     section_samples: _SectionSamples | None = None,
     preview: bool = False,
     piece_receipt: list[_LinearPieceNonabsence] | None = None,
+    defer_optional_pieces: bool = False,
 ) -> _CBoolInterval:
     if preview:
         return _preview_relation_relation(self, x, y, ops)
@@ -295,9 +296,10 @@ def _relation_relation(
     ):
         return _BOOL_MAYBE
     comparison = _refine_linear_set_relation(self, x, y, ops, left, right, comparison)
-    comparison = _refine_linear_piece_set_relation(
-        self, x, y, ops, left, right, comparison, piece_receipt
-    )
+    if not defer_optional_pieces:
+        comparison = _refine_linear_piece_set_relation(
+            self, x, y, ops, left, right, comparison, piece_receipt
+        )
     comparison = _refine_polynomial_set_relation(
         self, x, y, ops, left, right, comparison
     )

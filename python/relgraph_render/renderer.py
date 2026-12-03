@@ -280,6 +280,28 @@ class _CheapRegionWork:
         return self.stage == _CheapRegionStage.POLYGON
 
 
+@dataclass
+class _RegionPieceAdmission:
+    # Spend a short full trial before changing scheduling. Thereafter give the
+    # optional proof a regular full trial; never memoize a truth decision.
+    misses: int = 0
+    remaining: int = 0
+
+    @property
+    def deferred(self) -> bool:
+        return self.remaining > 0
+
+    def observe(self, state: Ternary) -> None:
+        if self.deferred:
+            self.remaining -= 1
+        elif state == Ternary.UNDECIDED:
+            self.misses = min(8, self.misses + 1)
+            if self.misses == 8:
+                self.remaining = 31
+        else:
+            self.misses = 0
+
+
 class ProgressiveRenderer:
     def __init__(
         self,
@@ -530,6 +552,7 @@ class ProgressiveRenderer:
         self._region_fast_forwarded_pixels = 0
         self._pixel_job_position = 0
         self._interactive = preview
+        self._region_piece_bands = (_RegionPieceAdmission(), _RegionPieceAdmission())
         self._interactive_cursor = 0
         self._interactive_generic_wave = False
         self._interactive_region_stride = 1
@@ -2794,6 +2817,12 @@ class ProgressiveRenderer:
 
         x_interval, y_interval = self._region_intervals(region)
         record_marker = self._classification_record_marker()
+        span = max(region.x1 - region.x0, region.y1 - region.y0)
+        pieces = (
+            self._region_piece_bands[int(span > 4)]
+            if self._interactive and not phase_first and 3 <= span <= 8
+            else None
+        )
         state = self._classify_box(
             x_interval,
             y_interval,
@@ -2801,7 +2830,10 @@ class ProgressiveRenderer:
             allow_mod_phase_section_absence=False,
             profile_source="region",
             trace_context=trace_context,
+            defer_optional_pieces=pieces is not None and pieces.deferred,
         )
+        if pieces is not None:
+            pieces.observe(state)
         record_index = self._classification_record_since(record_marker)
         if state == Ternary.UNDECIDED:
             if not phase_first and self._try_linear_polygon_region(region, trace_context):
@@ -4131,6 +4163,7 @@ class ProgressiveRenderer:
         witness_x: _CInterval | None = None,
         witness_y: _CInterval | None = None,
         profile_source: str = "classify",
+        defer_optional_pieces: bool = False,
         trace_context: _ClassificationTraceContext | None = None,
         pixel_job_index: int | None = None,
     ) -> Ternary:
@@ -4354,6 +4387,7 @@ class ProgressiveRenderer:
                 allow_deep_periodic_absence=can_prove_existence,
                 section_samples=section_samples,
                 allow_mod_phase_section_absence=allow_mod_phase_section_absence,
+                defer_optional_pieces=defer_optional_pieces,
             )
             self._record_phase_elapsed("relation_eval", perf_counter() - relation_start)
             direct_state = _cells.interval_cell_state(relation, has_witness=has_witness)
