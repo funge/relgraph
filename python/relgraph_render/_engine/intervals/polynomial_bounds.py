@@ -171,12 +171,17 @@ def _polynomial_native(
     if operation == "div" and right.lo <= 0 <= right.hi:
         _polynomial_fail(attempt, "zero_division")
     attempt.charge()
-    result = {
-        "add": attempt.ops.add,
-        "sub": attempt.ops.sub,
-        "mul": attempt.ops.mul,
-        "div": attempt.ops.div,
-    }[operation](left, right)
+    ops = attempt.ops
+    if operation == "add":
+        result = ops.add(left, right)
+    elif operation == "sub":
+        result = ops.sub(left, right)
+    elif operation == "mul":
+        result = ops.mul(left, right)
+    elif operation == "div":
+        result = ops.div(left, right)
+    else:
+        raise KeyError(operation)
     if not _finite_interval(result):
         _polynomial_fail(attempt, "nonfinite")
     return result
