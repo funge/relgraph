@@ -310,7 +310,8 @@ def _peel_bounded_sine_order_operand(node: ast.expr) -> ast.expr | None:
     return None
 
 
-def parse_formula(source: str) -> _Formula:
+def parse_formula(source: str, *, optimize_render_order: bool = False) -> _Formula:
+    """Keep the canonical tree by default; the progressive renderer opts in."""
     alternatives = []
     for raw_alternative in raw._iter_raw_alternatives(source):
         constraints = []
@@ -320,7 +321,7 @@ def parse_formula(source: str) -> _Formula:
             raw_right = _adopt_raw_expr(relation.right)
             simplified_left = _simplify_expr(raw_left)
             simplified_right = _simplify_expr(raw_right)
-            if operator in {"<", ">"}:
+            if optimize_render_order and operator in {"<", ">"}:
                 inner_left = _peel_bounded_sine_order_operand(simplified_left)
                 inner_right = _peel_bounded_sine_order_operand(simplified_right)
                 if inner_left is not None and inner_right is not None:

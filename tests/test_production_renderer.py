@@ -84,6 +84,10 @@ class ProductionRendererTests(unittest.TestCase):
 
         from relgraph_render._engine.formulas.model import parse_formula
 
+        canonical = parse_formula("sin(sin(x)) > sin(cos(y))").constraints[0]
+        self.assertEqual(ast.unparse(canonical.left), "sin(sin(x))")
+        self.assertEqual(ast.unparse(canonical.right), "sin(cos(y))")
+
         for source, expected in (
             ("sin(sin(x)) > sin(sin(y))", ("sin(x)", "sin(y)")),
             ("sin(cos(1/x)) < sin(sin(y))", ("cos(1 / x)", "sin(y)")),
@@ -94,7 +98,7 @@ class ProductionRendererTests(unittest.TestCase):
             ("sin(sin(x)) >= sin(cos(y))", ("sin(sin(x))", "sin(cos(y))")),
         ):
             with self.subTest(source=source):
-                formula = parse_formula(source)
+                formula = parse_formula(source, optimize_render_order=True)
                 relation = formula.constraints[0]
                 self.assertEqual(formula.source, source)
                 self.assertEqual((ast.unparse(relation.left), ast.unparse(relation.right)), expected)
@@ -115,7 +119,8 @@ class ProductionRendererTests(unittest.TestCase):
         ):
             with self.subTest(source=source, point=point):
                 value = _formula_relation(
-                    parse_formula(source), *(renderer.ops.point(v) for v in point), renderer.ops,
+                    parse_formula(source, optimize_render_order=True),
+                    *(renderer.ops.point(v) for v in point), renderer.ops,
                 )
                 self.assertEqual((value.lo, value.hi), expected)
 

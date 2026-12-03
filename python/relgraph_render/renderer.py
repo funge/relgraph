@@ -353,7 +353,7 @@ class ProgressiveRenderer:
         if not (left < right and bottom < top):
             raise ValueError("bounds must satisfy left < right and bottom < top")
 
-        self.formula = parse_formula(formula)
+        self.formula = parse_formula(formula, optimize_render_order=True)
         self.bounds = (float(left), float(right), float(bottom), float(top))
         self.width = int(width)
         self.height = int(height)
