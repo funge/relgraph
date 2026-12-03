@@ -112,6 +112,7 @@ from relgraph_render._engine.rendering.guarded_explicit import (
     _guarded_explicit_state,
 )
 from relgraph_render._engine.evaluation.context import _formula_dependency
+from relgraph_render._engine.rendering.reflection import _SignReflection
 from relgraph_render._engine.proofs.gcd_rays import _gcd_primitive_ray_plan
 from relgraph_render._engine.proofs.guarded_gcd_rays import (
     _GuardedGCDRayPlan,
@@ -404,6 +405,7 @@ class ProgressiveRenderer:
         )
         self._gcd_ray_plan: tuple[Fraction, tuple[tuple[int, int], ...]] | None = None
         self._gcd_ray_candidate_cache = None
+        self._gcd_ray_reflection: _SignReflection | None = None
         self._guarded_gcd_ray_plan_checked = False
         self._guarded_gcd_ray_plan: _GuardedGCDRayPlan | None = None
         self._explicit_expression = (
@@ -2490,9 +2492,21 @@ class ProgressiveRenderer:
                 self._gcd_ray_candidate_cache = _GcdRayCandidateCache(
                     self._x_edges, self._y_edges, self.ops, self._gcd_ray_plan
                 )
-            # The ordinary region queue owns exactly the untested pixels. Peel
-            # off a rectangle along pixel boundaries (Tupper 4.4.1); keep at most
-            # a partial row and the full rows below it, never a whole hidden mask.
+                if (
+                    self._interactive
+                    and self.undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
+                    and self.width * self.height <= 512 * 512
+                    and len(self._pending_regions) == 1
+                    and self._pending_regions[0] == _Region(0, self.width, 0, self.height)
+                ):
+                    # The admitted single positive-threshold gcd(x,y) predicate
+                    # and its domain are unchanged by either sign flip.
+                    reflection = _SignReflection.for_edges(self._x_edges, self._y_edges)
+                    if reflection is not None:
+                        self._pending_regions = deque(reflection.representative_tiles())
+                        self._gcd_ray_reflection = reflection
+            # Peel a bounded rectangle off the queue, which owns either
+            # untested pixels or one representative per untested orbit.
             region = self._pending_regions[0]
             row_width = region.x1 - region.x0
             if max_pixels < row_width:
@@ -2515,7 +2529,31 @@ class ProgressiveRenderer:
                 tile,
                 candidate_cache=self._gcd_ray_candidate_cache,
             )
-            # No ownership or counters change until the tile proof returns.
+            tile_width = tile.x1 - tile.x0
+            reflection = self._gcd_ray_reflection
+            def outcomes():
+                for offset, state in enumerate(states):
+                    col = tile.x0 + offset % tile_width
+                    row = tile.y0 + offset // tile_width
+                    targets = reflection.orbit(col, row) if reflection else ((col, row),)
+                    for x, y in targets:
+                        yield x, y, y * self.width + x, state
+
+            actual_present = actual_absent = 0
+            if self._interactive:
+                for _, _, index, state in outcomes():
+                    previous = self._data[index]
+                    if (
+                        state != Ternary.UNDECIDED
+                        and previous != Ternary.UNDECIDED
+                        and previous != state
+                    ):
+                        raise RuntimeError("Conflicting definite gcd raster certificates")
+                    if previous == Ternary.UNDECIDED:
+                        actual_present += int(state == Ternary.PRESENT)
+                        actual_absent += int(state == Ternary.ABSENT)
+
+            # Commit the entire small tile only after proof and conflict checks.
             self._pending_regions.popleft()
             if tile.y1 < region.y1:
                 self._pending_regions.appendleft(
@@ -2525,34 +2563,13 @@ class ProgressiveRenderer:
                 self._pending_regions.appendleft(
                     _Region(tile.x1, region.x1, tile.y0, tile.y1),
                 )
-            tile_width = tile.x1 - tile.x0
-            actual_present = actual_absent = 0
-            if self._interactive:
-                for offset, state in enumerate(states):
-                    index = (
-                        (tile.y0 + offset // tile_width) * self.width
-                        + tile.x0
-                        + offset % tile_width
-                    )
-                    previous = self._data[index]
-                    if (
-                        state != Ternary.UNDECIDED
-                        and previous != Ternary.UNDECIDED
-                        and previous != state
-                    ):
-                        raise RuntimeError(
-                            "Conflicting definite gcd raster certificates"
-                        )
-                    if previous == Ternary.UNDECIDED:
-                        actual_present += int(state == Ternary.PRESENT)
-                        actual_absent += int(state == Ternary.ABSENT)
-            for offset, state in enumerate(states):
-                col = tile.x0 + offset % tile_width
-                row = tile.y0 + offset // tile_width
-                index = row * self.width + col
-                if not self._interactive or self._data[index] == Ternary.UNDECIDED:
-                    self._data[index] = state
+            for col, row, index, state in outcomes():
+                if self._interactive and self._data[index] != Ternary.UNDECIDED:
+                    continue
+                self._data[index] = state
                 if state == Ternary.UNDECIDED:
+                    # Never transfer uncertainty as a decision. Each original
+                    # pixel receives its own ordinary fallback work.
                     self._activate_pixel_job(col, row)
             present = states.count(Ternary.PRESENT)
             absent = states.count(Ternary.ABSENT)
@@ -2577,6 +2594,7 @@ class ProgressiveRenderer:
                 self._gcd_primitive_ray_raster_pending = False
                 self._gcd_ray_candidate_cache = None
                 self._gcd_ray_plan = None
+                self._gcd_ray_reflection = None
                 self._passes += 1
             return len(states)
         finally:

@@ -1,0 +1,102 @@
+# Copyright (c) 2026 John Funge
+# SPDX-License-Identifier: AGPL-3.0-only
+import math
+import os
+from fractions import Fraction
+import unittest
+from unittest.mock import patch
+
+from relgraph_render import renderer as r
+from relgraph_render._engine.rendering.gcd_raster import _gcd_primitive_ray_region_states
+from relgraph_render._engine.rendering.geometry import _Region, _axis_edges
+from relgraph_render._engine.rendering.reflection import _SignReflection
+
+
+class BoxOps:
+    @staticmethod
+    def make(lo, hi):
+        from types import SimpleNamespace
+        return SimpleNamespace(lo=lo, hi=hi)
+
+
+class RayReflectionTests(unittest.TestCase):
+    def test_orbits_partition_odd_rectangular_original_lattice(self):
+        x, y = _axis_edges(-10., 10., 35), _axis_edges(-5., 5., 18)
+        m = _SignReflection.for_edges(x, y)
+        cells = []
+        for region in m.representative_tiles():
+            for row in range(region.y0, region.y1):
+                for col in range(region.x0, region.x1):
+                    cells.extend(m.orbit(col, row))
+        self.assertEqual(sorted(cells), sorted((i,j) for i in range(35) for j in range(18)))
+        changed = list(x)
+        lo, hi = changed[0]
+        changed[0] = (math.nextafter(lo, math.inf), hi)
+        m = _SignReflection.for_edges(tuple(changed), y)
+        self.assertFalse(m.reflect_x)
+        self.assertTrue(m.reflect_y)
+
+    def test_boundary_only_and_strict_threshold(self):
+        for bounds, direction, perturbed, state in (
+            ((1.75, 2., 2., 2.25), (1, 1), False, r.Ternary.PRESENT),
+            ((-2., -1.75, 2., 2.25), (-1, 1), False, r.Ternary.PRESENT),
+            ((0.75, 1., 1., 1.25), (1, 1), False, r.Ternary.ABSENT),
+            ((1.75, 2., 2., 2.25), (1, 1), True, r.Ternary.UNDECIDED),
+        ):
+            x = _axis_edges(*bounds[:2], 1)
+            y = _axis_edges(*bounds[2:], 1)
+            if perturbed:
+                x = (x[0], (math.nextafter(x[1][0], -math.inf), x[1][1]))
+            got = _gcd_primitive_ray_region_states(
+                bounds, x, y, BoxOps(), (Fraction(1), (direction,)), _Region(0, 1, 0, 1)
+            )
+            self.assertEqual(got, bytes((state,)))
+
+    @unittest.skipUnless(os.environ.get("RELGRAPH_TEST_LIBRARY"), "requires built native library")
+    def test_interrupted_proof_does_not_consume_an_orbit(self):
+        a = r.ProgressiveRenderer(
+            "gcd(x,y)>1", bounds=(-4., 4., -4., 4.), width=32, height=32,
+            preview=True, library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        a._refine_gcd_primitive_ray_raster(1)
+        owners = tuple(a._pending_regions)
+        data = a.snapshot().data
+        counts = tuple(a._pixel_counts)
+        with patch.object(r, "_gcd_primitive_ray_region_states", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                a._refine_gcd_primitive_ray_raster(1)
+        self.assertEqual(tuple(a._pending_regions), owners)
+        self.assertEqual(a.snapshot().data, data)
+        self.assertEqual(tuple(a._pixel_counts), counts)
+        self.assertEqual(a._refine_gcd_primitive_ray_raster(1), 1)
+        self.assertNotEqual(tuple(a._pending_regions), owners)
+
+    @unittest.skipUnless(os.environ.get("RELGRAPH_TEST_LIBRARY"), "requires built native library")
+    def test_progressive_sweep_matches_non_reflected_final_states(self):
+        for bounds, w, h in [
+            ((-4., 4., -4., 4.), 32, 32),
+            ((-4., 4., -5., 5.), 35, 18),
+            ((-3., 4., -5., 5.), 35, 18),
+        ]:
+            args=dict(bounds=bounds, width=w, height=h, preview=True,
+                      library_path=os.environ["RELGRAPH_TEST_LIBRARY"])
+            ref=r.ProgressiveRenderer("gcd(x,y)>1",**args)
+            cand=r.ProgressiveRenderer("gcd(x,y)>1",**args)
+            for arm in (ref,cand):
+                result=arm.snapshot()
+                for _ in range(1000):
+                    if arm.complete:
+                        break
+                    if arm is ref:
+                        with patch.object(_SignReflection,"for_edges",return_value=None):
+                            result=arm.refine_budget(max_work_quanta=32,time_budget_seconds=1.)
+                    else:
+                        result=arm.refine_budget(max_work_quanta=32,time_budget_seconds=1.)
+                self.assertTrue(arm.complete)
+                if arm is ref:
+                    expected=result.data
+            self.assertEqual(result.data, expected)
+            self.assertLess(cand._direct_absent_classifications, ref._direct_absent_classifications)
+            if w==32:
+                self.assertEqual(result.data.count(r.Ternary.PRESENT),456)
+                self.assertEqual(result.data.count(r.Ternary.UNDECIDED),0)
