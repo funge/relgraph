@@ -500,9 +500,10 @@ class ProgressiveRenderer:
         )
         self._joint_point_eligible |= self._gcd_point_plan is not None
         self._cheap_pixel_attempted: set[int] = set()
-        # Only the front owner can hold a cover. An empty stack means its
-        # attempt failed and the ordinary pixel search takes over next.
+        # Only the front owner can hold a live cover. Failed owners rotate
+        # to the back until their ordinary depth-zero search takes over.
         self._phase_cover: tuple[int, list[_Box]] | None = None
+        self._phase_cover_spent: set[int] = set()
         self._exact_pixel_attempted: set[int] = set()
         self._exact_pixel_eligible = _exact_pixel_candidate(self.formula)
         self._joint_point_attempted: set[int] = set()
@@ -3644,6 +3645,7 @@ class ProgressiveRenderer:
 
     def _finish_pixel_job(self, index: int, state: Ternary) -> int:
         self._cheap_pixel_attempted.discard(index)
+        self._phase_cover_spent.discard(index)
         self._exact_pixel_attempted.discard(index)
         self._equality_absence_attempted.discard(index)
         owner = self._pixel_job_regions.pop(index, None)
@@ -3703,6 +3705,7 @@ class ProgressiveRenderer:
             or self._next_regions
             or self._region_probes
             or index not in self._cheap_pixel_attempted
+            or index in self._phase_cover_spent
             or index in self._pixel_job_regions
             or self._data[index] != Ternary.UNDECIDED
         ):
@@ -3714,9 +3717,6 @@ class ProgressiveRenderer:
         if not depth_limit or len(pending) != 1 or pending[0].depth != 0:
             return False
         cover = self._phase_cover
-        if cover is not None and cover[0] == index and not cover[1]:
-            self._phase_cover = None
-            return False
         try:
             stack = cover[1] if cover is not None and cover[0] == index else list(
                 reversed(_split_box(pending[0], self.ops, dependency=self._formula_dependency))
@@ -3740,8 +3740,12 @@ class ProgressiveRenderer:
             stack.extend(reversed(children))
         if not absent and not children:
             # An unresolved leaf invalidates the entire cover.
-            stack.clear()
-        elif not stack:
+            self._phase_cover = None
+            self._phase_cover_spent.add(index)
+            self._record_classification(Ternary.UNDECIDED)
+            self._active_pixels.append(index)
+            return True
+        if not stack:
             self._phase_cover = None
             del self._pixel_jobs[index]
             self._pending_pixel_boxes -= len(pending)
@@ -3894,6 +3898,7 @@ class ProgressiveRenderer:
                 else:
                     self._active_pixels.append(index)
                 return witness_processed
+        self._phase_cover_spent.discard(index)
         pending = self._pixel_jobs.pop(index, [])
         self._pending_pixel_boxes -= len(pending)
         # A pixel is absent only if every sub-box is absent. Preserve an
