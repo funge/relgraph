@@ -134,7 +134,11 @@ from relgraph_render.waves import (
     refine_region_probe,
 )
 from relgraph_render._engine.proofs import core as _proofs
-from relgraph_render._engine.proofs.rewrites import _TrigPhaseProof, _compile_phase_program
+from relgraph_render._engine.proofs.rewrites import (
+    _PhaseCertificate,
+    _TrigPhaseProof,
+    _compile_phase_program,
+)
 from relgraph_render._engine.proofs.removable_limits import (
     _recognized_isolated_removable_limit_points,
 )
@@ -502,7 +506,8 @@ class ProgressiveRenderer:
         self._cheap_pixel_attempted: set[int] = set()
         # Only the front owner can hold a live cover. Failed owners rotate
         # to the back until their ordinary depth-zero search takes over.
-        self._phase_cover: tuple[int, list[_Box]] | None = None
+        self._phase_cover: tuple[int, list[tuple[_Box, _PhaseCertificate | None]]] | None = None
+        self._phase_cover_parent: tuple[int, _PhaseCertificate] | None = None
         self._phase_cover_spent: set[int] = set()
         self._exact_pixel_attempted: set[int] = set()
         self._exact_pixel_eligible = _exact_pixel_candidate(self.formula)
@@ -3717,15 +3722,27 @@ class ProgressiveRenderer:
         if not depth_limit or len(pending) != 1 or pending[0].depth != 0:
             return False
         cover = self._phase_cover
+        parent = self._phase_cover_parent
+        root_certificate = parent[1] if parent is not None and parent[0] == index else None
         try:
-            stack = cover[1] if cover is not None and cover[0] == index else list(
-                reversed(_split_box(pending[0], self.ops, dependency=self._formula_dependency))
-            )
+            stack = cover[1] if cover is not None and cover[0] == index else [
+                (child, root_certificate)
+                for child in reversed(
+                    _split_box(pending[0], self.ops, dependency=self._formula_dependency)
+                )
+            ]
             if not stack:
                 return False
-            box = stack[-1]
+            box, certificate = stack[-1]
             self.ops.cooperate()
-            absent = phase.classify(box.x, box.y) == Ternary.ABSENT
+            restricted = (
+                None if certificate is None else
+                phase.restrict_certificate(certificate, box.x, box.y)
+            )
+            absent = (
+                phase.classify(box.x, box.y) == Ternary.ABSENT
+                if restricted is None else not restricted.targets
+            )
             children = (
                 _split_box(box, self.ops, dependency=self._formula_dependency)
                 if not absent and box.depth < depth_limit else []
@@ -3735,9 +3752,11 @@ class ProgressiveRenderer:
             self._active_pixels.appendleft(index)
             raise
 
+        if parent is not None and parent[0] == index:
+            self._phase_cover_parent = None
         stack.pop()
         if children:
-            stack.extend(reversed(children))
+            stack.extend((child, restricted) for child in reversed(children))
         if not absent and not children:
             # An unresolved leaf invalidates the entire cover.
             self._phase_cover = None
@@ -4132,12 +4151,24 @@ class ProgressiveRenderer:
             )
             can_prove_existence = allow_existence_proof and has_witness
             if self._trig_phase_proof is not None:
-                state = self._trig_phase_proof.classify(
-                    x,
-                    y,
-                    proof_x if can_prove_existence and not whole_cover_preview else None,
-                    proof_y if can_prove_existence and not whole_cover_preview else None,
-                )
+                phase = self._trig_phase_proof
+                wx = proof_x if can_prove_existence and not whole_cover_preview else None
+                wy = proof_y if can_prove_existence and not whole_cover_preview else None
+                owner = self._inflight_pixel_job
+                if (
+                    profile_source == "cheap_pixel"
+                    and owner is not None
+                    and not self._record_classification_boxes
+                    and not (self._pending_regions or self._next_regions or self._region_probes)
+                    and owner not in self._pixel_job_regions
+                    and self.max_subdivision_depth != 0
+                ):
+                    state, certificate = phase.classify_with_certificate(x, y, wx, wy)
+                    self._phase_cover_parent = (
+                        (owner, certificate) if certificate is not None else None
+                    )
+                else:
+                    state = phase.classify(x, y, wx, wy)
                 # On a miss, preserve normal subdivision and then queue
                 # unresolved original pixels for the rich fallback.
                 phase_region = profile_source in (

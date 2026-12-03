@@ -16,3 +16,14 @@ the untouched owner to ordinary refinement; no partial cover marks pixels.
 Every probe consumes one ordinary classification quantum and observes session
 control. The pass respects the requested depth limit and is disabled in
 classification-box replay, which does not encode nested cover certificates.
+
+## Inheriting exclusions from an existing parent evaluation
+
+Following the containment rule in Tupper's thesis §4.6, reuse only the
+targets that intersected the already computed directed phase ranges on the
+parent. A target excluded on that closed box cannot occur on a contained
+child. The certificate belongs to the exact phase evaluator and stores the
+numeric outer bounds; a foreign or widened box cannot inherit it. A child
+reevaluates live roots with a shared instruction set. Failed restriction
+falls back to the unchanged full child classification. Certificate use is
+absent-only and does not change the renderer's existence proofs.

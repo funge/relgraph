@@ -99,6 +99,72 @@ class PhaseLifecycleTests(unittest.TestCase):
         self.assertEqual(len(r._pixel_jobs[owner]), 1)
         self.assertIsNone(r._phase_cover)
 
+    def test_phase_certificate_declines_wider_boxes_and_other_programs(self):
+        first = self.make_session("sin(x)=cos(y)")._renderer._trig_phase_proof
+        second = self.make_session("sin(x)=cos(y)")._renderer._trig_phase_proof
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        x = first._ops.make(0, 1.5)
+        y = first._ops.make(0, 1.5)
+        state, parent = first.classify_with_certificate(x, y, None, None)
+        self.assertEqual(state, Ternary.UNDECIDED)
+        self.assertIsNotNone(parent)
+        child = first._ops.make(0, 0.25)
+        restricted = first.restrict_certificate(parent, child, child)
+        self.assertIsNotNone(restricted)
+        self.assertEqual(restricted.targets, ())
+        self.assertEqual(first.classify(child, child), Ternary.ABSENT)
+        # The wider original box contains solutions; its empty child's
+        # certificate must not be applied backwards to it.
+        self.assertIsNone(first.restrict_certificate(restricted, x, y))
+        self.assertIsNone(second.restrict_certificate(parent, child, child))
+        invalid = first._ops.make(float("nan"), float("nan"))
+        self.assertIsNone(first.restrict_certificate(parent, invalid, child))
+
+    def test_unusable_inheritance_falls_back_to_full_child_classifier(self):
+        r, owner = self.cover_owner()
+        root, = r._pixel_jobs[owner]
+        phase = r._trig_phase_proof
+        # Use a deliberately unrelated certificate source.
+        foreign = self.make_session("sin(x)=cos(y)")._renderer._trig_phase_proof
+        _, certificate = foreign.classify_with_certificate(
+            foreign._ops.make(0, 2), foreign._ops.make(0, 2), None, None
+        )
+        self.assertIsNotNone(certificate)
+        r._phase_cover_parent = (owner, certificate)
+        with patch.object(phase, "classify", return_value=Ternary.UNDECIDED) as full:
+            self.assertTrue(self.advance_cover(r, owner))
+        full.assert_called_once()
+        self.assertIs(r._pixel_jobs[owner][0], root)
+        self.assertEqual(r._data[owner], Ternary.UNDECIDED)
+        self.assertIsNone(r._phase_cover_parent)
+
+    def test_interrupted_restriction_keeps_same_child_and_parent(self):
+        r, owner = self.cover_owner()
+        phase = r._trig_phase_proof
+        _, certificate = phase.classify_with_certificate(
+            phase._ops.make(-4, 4), phase._ops.make(-4, 4), None, None
+        )
+        self.assertIsNotNone(certificate)
+        r._phase_cover_parent = (owner, certificate)
+        with patch.object(phase, "restrict_certificate", side_effect=[
+            ProgressiveSessionInterrupted,
+            None,
+        ]) as attempt, patch.object(phase, "classify", return_value=Ternary.UNDECIDED):
+            before = r._undecided_classifications
+            with self.assertRaises(ProgressiveSessionInterrupted):
+                self.advance_cover(r, owner)
+            self.assertIs(r._phase_cover_parent[1], certificate)
+            self.assertEqual(r._undecided_classifications, before)
+            self.assertTrue(self.advance_cover(r, owner))
+        for call in attempt.call_args_list:
+            self.assertIs(call.args[0], certificate)
+        first, second = (call.args[1:] for call in attempt.call_args_list)
+        self.assertEqual([(v.lo, v.hi) for v in first],
+                         [(v.lo, v.hi) for v in second])
+        self.assertIsNone(r._phase_cover_parent)
+        self.assertEqual(r._undecided_classifications, before + 1)
+
     def test_cover_does_not_split_when_depth_zero(self):
         r, owner = self.cover_owner()
         r.max_subdivision_depth = 0

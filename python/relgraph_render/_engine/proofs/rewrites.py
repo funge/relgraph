@@ -118,6 +118,17 @@ def _compile_phase_program(formula: _Formula) -> _PhaseProgram | None:
     return _PhaseProgram(tuple(instructions), tuple(roots))
 
 
+type _PhaseTargets = list[tuple[int, _CInterval]]
+type _PhaseBounds = tuple[float, float, float, float]
+
+
+@dataclass(frozen=True, slots=True)
+class _PhaseCertificate:
+    owner: object
+    bounds: _PhaseBounds
+    targets: tuple[tuple[int, _CInterval], ...]
+
+
 class _TrigPhaseProof:
     """Share every unique node per box. Admit pure finite branch predicates only."""
 
@@ -143,6 +154,7 @@ class _TrigPhaseProof:
             tuple(step for step in self._steps if dependencies[root] & (1 << step[0]))
             for root, _ in self._roots
         )
+        self._certificate_owner = object()
         self._point_slots = lru_cache(maxsize=2048)(self._new_point_slots)
         self._scope: (
             tuple[
@@ -252,13 +264,9 @@ class _TrigPhaseProof:
                     return Ternary.PRESENT
         return Ternary.UNDECIDED
 
-    def classify(
-        self,
-        x: _CInterval,
-        y: _CInterval,
-        witness_x: _CInterval | None = None,
-        witness_y: _CInterval | None = None,
-    ) -> Ternary | None:
+    def _candidate_targets(
+        self, x: _CInterval, y: _CInterval
+    ) -> _PhaseTargets | None:
         if not (
             math.isfinite(x.lo)
             and math.isfinite(x.hi)
@@ -297,6 +305,16 @@ class _TrigPhaseProof:
                     target = self._ops.pi_multiple(2 * period * k + 1, 2)
                     if target.lo <= value.hi and value.lo <= target.hi:
                         targets.append((i, target))
+        return targets
+
+    def _classify_targets(
+        self,
+        targets: _PhaseTargets,
+        x: _CInterval,
+        y: _CInterval,
+        witness_x: _CInterval | None,
+        witness_y: _CInterval | None,
+    ) -> Ternary:
         if not targets:
             return Ternary.ABSENT
         if (
@@ -307,6 +325,58 @@ class _TrigPhaseProof:
         ):
             return Ternary.UNDECIDED
         return self._witness(targets, witness_x, witness_y)
+
+    def classify(
+        self,
+        x: _CInterval,
+        y: _CInterval,
+        witness_x: _CInterval | None = None,
+        witness_y: _CInterval | None = None,
+    ) -> Ternary | None:
+        targets = self._candidate_targets(x, y)
+        if targets is None:
+            return None
+        return self._classify_targets(targets, x, y, witness_x, witness_y)
+
+    def classify_with_certificate(
+        self,
+        x: _CInterval,
+        y: _CInterval,
+        witness_x: _CInterval | None,
+        witness_y: _CInterval | None,
+    ) -> tuple[Ternary | None, _PhaseCertificate | None]:
+        targets = self._candidate_targets(x, y)
+        if targets is None:
+            return None, None
+        state = self._classify_targets(targets, x, y, witness_x, witness_y)
+        certificate = (
+            _PhaseCertificate(self._certificate_owner, (x.lo, x.hi, y.lo, y.hi),
+                              tuple(targets))
+            if state == Ternary.UNDECIDED else None
+        )
+        return state, certificate
+
+    def restrict_certificate(
+        self, parent: _PhaseCertificate, x: _CInterval, y: _CInterval
+    ) -> _PhaseCertificate | None:
+        """Filter live targets only within their directed proof's closed box."""
+        if parent.owner is not self._certificate_owner:
+            return None
+        bounds = (x.lo, x.hi, y.lo, y.hi)
+        x0, x1, y0, y1 = bounds
+        a, b, c, d = parent.bounds
+        if not (a <= x0 <= x1 <= b and c <= y0 <= y1 <= d):
+            return None
+        values = [x, y] + [x] * len(self._steps)
+        ready: set[int] = set()
+        live = []
+        for i, target in parent.targets:
+            if not self._execute(values, self._root_steps[i], ready):
+                return None
+            value = values[self._roots[i][0]]
+            if value.lo <= target.hi and target.lo <= value.hi:
+                live.append((i, target))
+        return _PhaseCertificate(self._certificate_owner, bounds, tuple(live))
 
 
 def _target_indices(value: _CInterval, period: int) -> range | None:
