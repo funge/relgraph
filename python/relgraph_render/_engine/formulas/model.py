@@ -310,7 +310,7 @@ def _peel_bounded_sine_order_operand(node: ast.expr) -> ast.expr | None:
     return None
 
 
-def parse_formula(source: str, *, optimize_render_order: bool = False) -> _Formula:
+def parse_formula(source: str, *, optimize_for_rendering: bool = False) -> _Formula:
     """Keep the canonical tree by default; the progressive renderer opts in."""
     alternatives = []
     for raw_alternative in raw._iter_raw_alternatives(source):
@@ -319,9 +319,9 @@ def parse_formula(source: str, *, optimize_render_order: bool = False) -> _Formu
             operator = relation.operator
             raw_left = _adopt_raw_expr(relation.left)
             raw_right = _adopt_raw_expr(relation.right)
-            simplified_left = _simplify_expr(raw_left)
-            simplified_right = _simplify_expr(raw_right)
-            if optimize_render_order and operator in {"<", ">"}:
+            simplified_left = _simplify_expr_impl(raw_left, None, optimize_for_rendering)
+            simplified_right = _simplify_expr_impl(raw_right, None, optimize_for_rendering)
+            if optimize_for_rendering and operator in {"<", ">"}:
                 inner_left = _peel_bounded_sine_order_operand(simplified_left)
                 inner_right = _peel_bounded_sine_order_operand(simplified_right)
                 if inner_left is not None and inner_right is not None:
@@ -447,10 +447,11 @@ def _simplify_expr(node: ast.expr) -> ast.expr:
 def _simplify_expr_impl(
     node: ast.expr,
     rewrites: list[str] | None,
+    optimize_for_rendering: bool = False,
 ) -> ast.expr:
     if isinstance(node, ast.BinOp):
-        left = _simplify_expr_impl(node.left, rewrites)
-        right = _simplify_expr_impl(node.right, rewrites)
+        left = _simplify_expr_impl(node.left, rewrites, optimize_for_rendering)
+        right = _simplify_expr_impl(node.right, rewrites, optimize_for_rendering)
         simplified = ast.BinOp(left=left, op=node.op, right=right)
         exact_rewrite = _exact_expression_rewrite(simplified)
         if exact_rewrite is not None:
@@ -462,14 +463,18 @@ def _simplify_expr_impl(
     if isinstance(node, ast.UnaryOp):
         return ast.UnaryOp(
             op=node.op,
-            operand=_simplify_expr_impl(node.operand, rewrites),
+            operand=_simplify_expr_impl(node.operand, rewrites, optimize_for_rendering),
         )
     if isinstance(node, ast.Call):
         simplified = ast.Call(
             func=node.func,
-            args=[_simplify_expr_impl(argument, rewrites) for argument in node.args],
+            args=[_simplify_expr_impl(argument, rewrites, optimize_for_rendering) for argument in node.args],
             keywords=[],
         )
+        if optimize_for_rendering:
+            wave = _bounded_triangle_wave_replacement(simplified)
+            if wave is not None:
+                return wave
         exact_rewrite = _exact_expression_rewrite(simplified)
         if exact_rewrite is None:
             return simplified
@@ -478,8 +483,157 @@ def _simplify_expr_impl(
             rewrites.append(rule.name)
         if not rule.resimplify:
             return replacement
-        return _simplify_expr_impl(replacement, rewrites)
+        return _simplify_expr_impl(replacement, rewrites, optimize_for_rendering)
     return node
+
+
+def _call_arguments(node: ast.AST, name: str, arity: int) -> list[ast.expr] | None:
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == name
+        and len(node.args) == arity
+        and not node.keywords
+    ):
+        return node.args
+    return None
+
+
+def _is_quarter_centered_mod_wave(node: ast.expr) -> bool:
+    if not (
+        isinstance(node, ast.BinOp)
+        and isinstance(node.op, ast.Sub)
+        and _constant_integer(node.right) == 1
+    ):
+        return False
+    outer = _call_arguments(node.left, "abs", 1)
+    if outer is None:
+        return False
+    center = outer[0]
+    if not (
+        isinstance(center, ast.BinOp)
+        and isinstance(center.op, ast.Sub)
+        and _constant_integer(center.right) == 2
+    ):
+        return False
+    args = _call_arguments(center.left, "mod", 2)
+    return (
+        args is not None
+        and _constant_integer(args[1]) == 4
+        and _is_total_mod_wave_phase(args[0])
+    )
+
+
+def _is_bounded_mod_wave_sum(u: ast.expr) -> bool:
+    # Each abs(mod(p,4)-2)-1 lies in [-1,1]. Admit at most three terms.
+    pending = [u]
+    count = 0
+    while pending:
+        term = pending.pop()
+        if isinstance(term, ast.BinOp) and isinstance(term.op, ast.Add):
+            pending.extend((term.left, term.right))
+            if count + len(pending) > 3:
+                return False
+        elif not _is_quarter_centered_mod_wave(term):
+            return False
+        else:
+            count += 1
+    return True
+
+
+def _bounded_triangle_wave_replacement(node: ast.Call) -> ast.expr | None:
+    args = _call_arguments(node, "max", 2)
+    if args is None:
+        return None
+    start = _call_arguments(args[0], "min", 2)
+    if start is None:
+        return None
+    m, reflected = start
+    rem = _call_arguments(m, "mod", 2)
+    shifted = args[1]
+    if not (
+        rem is not None
+        and _constant_integer(rem[1]) == 4
+        and isinstance(reflected, ast.BinOp)
+        and isinstance(reflected.op, ast.Sub)
+        and _constant_integer(reflected.left) == 2
+        and isinstance(shifted, ast.BinOp)
+        and isinstance(shifted.op, ast.Sub)
+        and _constant_integer(shifted.right) == 4
+    ):
+        return None
+    u = rem[0]
+    reflected_rem = _call_arguments(reflected.right, "mod", 2)
+    shifted_rem = _call_arguments(shifted.left, "mod", 2)
+    if not (
+        reflected_rem is not None
+        and shifted_rem is not None
+        and _constant_integer(reflected_rem[1]) == 4
+        and _constant_integer(shifted_rem[1]) == 4
+        and _is_bounded_mod_wave_sum(u)
+        and _is_bounded_mod_wave_sum(reflected_rem[0])
+        and _is_bounded_mod_wave_sum(shifted_rem[0])
+        and _ast_equivalent(u, reflected_rem[0])
+        and _ast_equivalent(u, shifted_rem[0])
+    ):
+        return None
+    # For -3 <= u <= 3, reflect across the cuts at -1 and 1:
+    # max(min(r,2-r),r-4), r=mod(u,4), equals the maximum of the
+    # tents 1-|u-1| and 1-|u+3|. This does not assume phase alignment.
+    def tent(op: ast.operator, offset: int) -> ast.BinOp:
+        distance = ast.BinOp(left=u, op=op, right=ast.Constant(value=offset))
+        magnitude = ast.Call(
+            func=ast.Name(id="abs", ctx=ast.Load()), args=[distance], keywords=[]
+        )
+        return ast.BinOp(left=ast.Constant(value=1), op=ast.Sub(), right=magnitude)
+
+    return ast.Call(
+        func=ast.Name(id="max", ctx=ast.Load()),
+        args=[tent(ast.Sub(), 1), tent(ast.Add(), 3)],
+        keywords=[],
+    )
+
+
+def _is_total_mod_wave_phase(root: ast.expr) -> bool:
+    """Recognize a small, total grammar over finite real coordinates."""
+    pending = [root]
+    visited = 0
+    while pending:
+        node = pending.pop()
+        visited += 1
+        if visited > 48:
+            return False
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            if type(node.value) is float and not math.isfinite(node.value):
+                return False
+        elif isinstance(node, ast.Name) and node.id in {"x", "y"}:
+            continue
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            pending.append(node.operand)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+            pending.extend((node.left, node.right))
+        elif (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Div)
+            and isinstance(node.right, ast.Constant)
+            and type(node.right.value) is int
+            and node.right.value != 0
+        ):
+            pending.append(node.left)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "sqrt"
+            and len(node.args) == 1
+            and not node.keywords
+            and isinstance(node.args[0], ast.Constant)
+            and type(node.args[0].value) is int
+            and node.args[0].value > 0
+        ):
+            continue
+        else:
+            return False
+    return True
 
 
 def _absolute_value_negation_operand(node: ast.expr) -> ast.expr | None:

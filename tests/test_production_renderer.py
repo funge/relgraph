@@ -98,7 +98,7 @@ class ProductionRendererTests(unittest.TestCase):
             ("sin(sin(x)) >= sin(cos(y))", ("sin(sin(x))", "sin(cos(y))")),
         ):
             with self.subTest(source=source):
-                formula = parse_formula(source, optimize_render_order=True)
+                formula = parse_formula(source, optimize_for_rendering=True)
                 relation = formula.constraints[0]
                 self.assertEqual(formula.source, source)
                 self.assertEqual((ast.unparse(relation.left), ast.unparse(relation.right)), expected)
@@ -119,10 +119,59 @@ class ProductionRendererTests(unittest.TestCase):
         ):
             with self.subTest(source=source, point=point):
                 value = _formula_relation(
-                    parse_formula(source, optimize_render_order=True),
+                    parse_formula(source, optimize_for_rendering=True),
                     *(renderer.ops.point(v) for v in point), renderer.ops,
                 )
                 self.assertEqual((value.lo, value.hi), expected)
+
+    def test_bounded_triangle_wave_only_rewrites_proven_range(self):
+        import ast
+
+        from relgraph_render._engine.formulas.model import parse_formula
+
+        def source(u, other=None):
+            m = f"mod({u},4)"
+            n = m if other is None else f"mod({other},4)"
+            return f"1/x<max(min({m},2-{n}),{m}-4)"
+
+        def wave(a):
+            return f"(abs(mod({a},4)-2)-1)"
+
+        terms = [wave("x"), wave("y"), wave("x-y")]
+        admissible = "+".join(terms)
+        cases = (
+            (source(admissible), True),
+            (source("+".join(terms+[wave("x+y")])), False),
+            (source(admissible, "+".join([*terms[:2], wave("x+y")])), False),
+            (source("+".join([*terms[:2], wave("1/x")])), False),
+        )
+        for formula, changed in cases:
+            with self.subTest(formula=formula):
+                plain = parse_formula(formula).constraints[0]
+                active = parse_formula(formula, optimize_for_rendering=True).constraints[0]
+                self.assertEqual(ast.unparse(plain.left), ast.unparse(active.left))
+                self.assertEqual(ast.unparse(plain.right) != ast.unparse(active.right), changed)
+
+    def test_bounded_triangle_wave_exact_points(self):
+        from relgraph_render._engine.evaluation.functions.core import _eval_expr_set
+        from relgraph_render._engine.formulas.model import parse_formula
+
+        renderer = ProgressiveRenderer(
+            "x=0", width=16, height=16,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        ops = renderer.ops
+        # Unrelated phases can yield u below -1; the second tent is required.
+        u = "(abs(mod(x,4)-2)-1)+(abs(mod(y,4)-2)-1)+(abs(mod(2,4)-2)-1)"
+        m = f"mod({u},4)"
+        s = f"0<max(min({m},2-{m}),{m}-4)"
+        plain = parse_formula(s).constraints[0].right
+        active = parse_formula(s, optimize_for_rendering=True).constraints[0].right
+        for x, y, expected in ((2,2,1), (1,1,-1), (0,1,0), (0,0,1), (-.5,-.5,0)):
+            for expr in (plain, active):
+                out = _eval_expr_set(expr, ops.point(x), ops.point(y), ops)
+                self.assertEqual([(b.interval.lo,b.interval.hi) for b in out.branches],
+                                 [(expected,expected)])
 
     def test_bounded_production_snapshots_and_counters(self):
         data = capture(os.environ["RELGRAPH_TEST_LIBRARY"])
