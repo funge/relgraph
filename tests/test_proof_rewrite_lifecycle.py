@@ -42,6 +42,69 @@ class PhaseLifecycleTests(unittest.TestCase):
         self.addCleanup(session.close)
         return session
 
+    def cover_owner(self):
+        r = self.make_session("sin(x*y)=cos(x+y)")._renderer
+        r._pending_regions.clear()
+        r._next_regions.clear()
+        r._region_probes.clear()
+        self.assertTrue(r._activate_pixel_job(3, 4))
+        owner = r._active_pixels[0]
+        r._cheap_pixel_attempted.add(owner)
+        return r, owner
+
+    def advance_cover(self, r, owner):
+        self.assertEqual(r._active_pixels.popleft(), owner)
+        return r._advance_phase_cover(owner)
+
+    def test_cover_requires_every_closed_child_and_charges_each_probe(self):
+        r, owner = self.cover_owner()
+        phase = r._trig_phase_proof
+        root, = r._pixel_jobs[owner]
+        before = r._undecided_classifications
+        with patch.object(phase, "classify", return_value=Ternary.ABSENT) as probe:
+            for _ in range(3):
+                self.assertTrue(self.advance_cover(r, owner))
+                self.assertEqual(r._data[owner], Ternary.UNDECIDED)
+                self.assertIs(r._pixel_jobs[owner][0], root)
+            self.assertTrue(self.advance_cover(r, owner))
+        self.assertEqual(r._data[owner], Ternary.ABSENT)
+        self.assertNotIn(owner, r._pixel_jobs)
+        self.assertIsNone(r._phase_cover)
+        self.assertEqual(r._undecided_classifications - before, 3)
+        boxes = [call.args for call in probe.call_args_list]
+        self.assertEqual(len(boxes), 4)
+        self.assertTrue(all(len(box) == 2 for box in boxes))  # No inward witness.
+        (x0, y0), (_, y1), (x1, _), _ = boxes
+        self.assertEqual((x0.lo, x0.hi, x1.lo, x1.hi),
+                         (root.x.lo, x0.hi, x0.hi, root.x.hi))
+        self.assertEqual((y0.lo, y0.hi, y1.lo, y1.hi),
+                         (root.y.lo, y0.hi, y0.hi, root.y.hi))
+
+    def test_cover_interruption_retries_child_and_inconclusive_leaf_falls_back(self):
+        r, owner = self.cover_owner()
+        r.max_subdivision_depth = 1
+        phase = r._trig_phase_proof
+        with patch.object(phase, "classify", side_effect=[
+            Ternary.ABSENT, ProgressiveSessionInterrupted, None,
+        ]) as probe:
+            self.assertTrue(self.advance_cover(r, owner))
+            before = r._undecided_classifications
+            with self.assertRaises(ProgressiveSessionInterrupted):
+                self.advance_cover(r, owner)
+            self.assertEqual(r._undecided_classifications, before)
+            self.assertTrue(self.advance_cover(r, owner))
+            self.assertEqual(probe.call_args_list[-1], probe.call_args_list[-2])
+            self.assertFalse(self.advance_cover(r, owner))
+        self.assertEqual(r._data[owner], Ternary.UNDECIDED)
+        self.assertEqual(len(r._pixel_jobs[owner]), 1)
+        self.assertIsNone(r._phase_cover)
+
+    def test_cover_does_not_split_when_depth_zero(self):
+        r, owner = self.cover_owner()
+        r.max_subdivision_depth = 0
+        self.assertFalse(self.advance_cover(r, owner))
+        self.assertIsNone(r._phase_cover)
+
     def test_phase_preserves_exact_work_cap_and_cancel_freezes_snapshot(self):
         session = self.make_session()
         self.assertIsNotNone(session._renderer._trig_phase_proof)
