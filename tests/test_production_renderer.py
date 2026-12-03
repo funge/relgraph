@@ -79,6 +79,46 @@ class AxisCoverAdmissionTests(unittest.TestCase):
 
 
 class ProductionRendererTests(unittest.TestCase):
+    def test_strict_nested_sine_order_rewrite(self):
+        import ast
+
+        from relgraph_render._engine.formulas.model import parse_formula
+
+        for source, expected in (
+            ("sin(sin(x)) > sin(sin(y))", ("sin(x)", "sin(y)")),
+            ("sin(cos(1/x)) < sin(sin(y))", ("cos(1 / x)", "sin(y)")),
+            ("sin(sin(x)) > sin(y)", ("sin(sin(x))", "sin(y)")),
+            ("sin(x) > sin(y)", ("sin(x)", "sin(y)")),
+            ("sin(sin(x)) > sin(tan(y))", ("sin(sin(x))", "sin(tan(y))")),
+            ("sin(sin(x)) = sin(sin(y))", ("sin(sin(x))", "sin(sin(y))")),
+            ("sin(sin(x)) >= sin(cos(y))", ("sin(sin(x))", "sin(cos(y))")),
+        ):
+            with self.subTest(source=source):
+                formula = parse_formula(source)
+                relation = formula.constraints[0]
+                self.assertEqual(formula.source, source)
+                self.assertEqual((ast.unparse(relation.left), ast.unparse(relation.right)), expected)
+
+    def test_strict_nested_sine_order_keeps_domain_and_boundary(self):
+        from relgraph_render._engine.formulas.model import parse_formula
+        from relgraph_render._engine.proofs.core import _formula_relation
+
+        renderer = ProgressiveRenderer(
+            "x=0", width=16, height=16,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        for source, point, expected in (
+            ("sin(sin(x)) > sin(sin(y))", (1, 0), (1, 1)),
+            ("sin(sin(x)) > sin(sin(y))", (0, 0), (0, 0)),
+            ("sin(cos(1/x)) < sin(sin(y))", (0, 1), (0, 0)),
+            ("sin(cos(1/x)) < sin(sin(y))", (1, 1), (1, 1)),
+        ):
+            with self.subTest(source=source, point=point):
+                value = _formula_relation(
+                    parse_formula(source), *(renderer.ops.point(v) for v in point), renderer.ops,
+                )
+                self.assertEqual((value.lo, value.hi), expected)
+
     def test_bounded_production_snapshots_and_counters(self):
         data = capture(os.environ["RELGRAPH_TEST_LIBRARY"])
         digest = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()

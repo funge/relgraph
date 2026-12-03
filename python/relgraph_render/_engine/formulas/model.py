@@ -287,6 +287,29 @@ class _Formula:
         )
 
 
+def _peel_bounded_sine_order_operand(node: ast.expr) -> ast.expr | None:
+    # Both inner trig functions have range [-1, 1] wherever defined, strictly
+    # inside sine's increasing branch [-pi/2, pi/2]. An outer sine therefore
+    # neither changes the operand's domain nor changes its relative order.
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "sin"
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        inner = node.args[0]
+        if (
+            isinstance(inner, ast.Call)
+            and isinstance(inner.func, ast.Name)
+            and inner.func.id in {"sin", "cos"}
+            and len(inner.args) == 1
+            and not inner.keywords
+        ):
+            return inner
+    return None
+
+
 def parse_formula(source: str) -> _Formula:
     alternatives = []
     for raw_alternative in raw._iter_raw_alternatives(source):
@@ -297,6 +320,11 @@ def parse_formula(source: str) -> _Formula:
             raw_right = _adopt_raw_expr(relation.right)
             simplified_left = _simplify_expr(raw_left)
             simplified_right = _simplify_expr(raw_right)
+            if operator in {"<", ">"}:
+                inner_left = _peel_bounded_sine_order_operand(simplified_left)
+                inner_right = _peel_bounded_sine_order_operand(simplified_right)
+                if inner_left is not None and inner_right is not None:
+                    simplified_left, simplified_right = inner_left, inner_right
             constraints.append(
                 _Relation(
                     left=simplified_left,
