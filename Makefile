@@ -186,3 +186,4 @@ test-evaluation:
 	PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_waves.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_production_renderer.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_proof_rewrite_lifecycle.py
+	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_chord_search.py

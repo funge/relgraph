@@ -7,7 +7,7 @@ from relgraph_render._engine.evaluation.context import CacheActivityStats
 from relgraph_render._engine.rendering.stats import ClearanceStats
 from fractions import Fraction
 from enum import IntEnum
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Iterator
 from relgraph_render._engine.evaluation.context import OperatorStats
 from relgraph_render._engine.evaluation.context import PhaseCacheActivityStats
 from relgraph_render._engine.evaluation.context import PhaseExpressionStats
@@ -43,6 +43,7 @@ from relgraph_render._engine.rendering.adaptive_columns import (
     _adaptive_column_eligible,
     _adaptive_column_step,
 )
+from relgraph_render._engine.rendering.chord_search import _chord_probes
 from relgraph_render._engine.rendering.explicit_columns import _ExplicitColumn
 from relgraph_render._engine.evaluation.context import _IntervalOps
 from relgraph_render._engine.proofs.exact_pixel import (
@@ -530,6 +531,32 @@ class ProgressiveRenderer:
         self._preview_deferred: list[_Region] = []
         self._preview_classifications = 0
         self._preview_active_seconds = 0.0
+        self._chord_search: Iterator[tuple[int, int] | None] | None = None
+        self._chord_steps = 0
+        self._chord_witnesses = 0
+        self._chord_since_regular = 0
+        if (
+            preview
+            and not record_classification_boxes
+            and 16 <= min(width, height)
+            and width * height <= 512 * 512
+            and undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
+            and self._formula_dependency == "xy"
+            and self._trig_phase_proof is None
+            and not (
+                self._explicit_column_pending
+                or self._explicit_row_pending
+                or self._guarded_explicit_pending
+                or self._relation_union_pending
+            )
+            and len(self.formula.alternatives) == 1
+            and len(self.formula.alternatives[0]) == 1
+        ):
+            relation = self.formula.alternatives[0][0]
+            if relation.operator in ("=", "==") and relation.composite_periodic_phases:
+                self._chord_search = _chord_probes(
+                    relation, self.ops, self._x_edges, self._y_edges
+                )
         self._pending_polygon: _CheapRegionWork | _LinearPolygonWork | None = None
         self._pending_polygon_context: _ClassificationTraceContext | None = None
         self._inflight_region: _Region | None = None
@@ -1576,6 +1603,32 @@ class ProgressiveRenderer:
         ):
             self._complete_region_wave()
 
+    def _advance_chord_search(self) -> bool:
+        search = self._chord_search
+        assert search is not None
+        try:
+            pixel = next(search)
+        except StopIteration:
+            self._chord_search = None
+            return False
+        self._chord_steps += 1
+        self._chord_since_regular += 1
+        state = Ternary.UNDECIDED
+        if pixel is not None:
+            x, y = pixel
+            if self._data[y * self.width + x] != Ternary.PRESENT:
+                self._paint(_Region(x, x + 1, y, y + 1), Ternary.PRESENT)
+                self._chord_witnesses += 1
+                state = Ternary.PRESENT
+        self._record_classification(state)
+        # No gain on the startup sample: give the established renderer all
+        # subsequent work. Never depend on a timing threshold for this choice.
+        if self._chord_steps >= 16000 or (
+            self._chord_steps >= 2048 and not self._chord_witnesses
+        ):
+            self._chord_search = None
+        return True
+
     def _refine_interactive_budget(
         self,
         *,
@@ -1619,8 +1672,25 @@ class ProgressiveRenderer:
                 ),
                 None,
             )
+            # Give the startup probe a short lead, then reserve regular
+            # service for region and pixel owners regardless of probe yield.
+            if (
+                self._chord_search is not None
+                and regions < max_regions
+                and (
+                    self._chord_steps < 2048
+                    or self._chord_since_regular < 15
+                    or choice is None
+                )
+                and not self.complete
+            ):
+                if self._advance_chord_search():
+                    completed += 1
+                    regions += 1
+                continue
             if choice is None:
                 break
+            self._chord_since_regular = 0
             if choice == 0:
                 self._advance_polygon()
                 actual = True
