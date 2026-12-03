@@ -3767,15 +3767,16 @@ class ProgressiveRenderer:
         job_position: int,
         active_queue_length: int,
     ) -> int:
-        if (
-            (max_boxes is None or max_boxes >= 1)
-            and (deadline is None or monotonic() <= deadline)
-            and self._advance_phase_cover(index)
-        ):
-            return 1
-        if self._phase_cover is not None and self._phase_cover[0] == index:
-            self._active_pixels.appendleft(index)
-            return 0
+        if self._trig_phase_proof is not None:
+            if (
+                (max_boxes is None or max_boxes >= 1)
+                and (deadline is None or monotonic() <= deadline)
+                and self._advance_phase_cover(index)
+            ):
+                return 1
+            if self._phase_cover is not None and self._phase_cover[0] == index:
+                self._active_pixels.appendleft(index)
+                return 0
         witness_processed = 0
         for eligible, kind in (
             (self._interactive, "cheap"),
