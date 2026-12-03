@@ -98,7 +98,7 @@ class ProductionRendererTests(unittest.TestCase):
             ("sin(sin(x)) >= sin(cos(y))", ("sin(sin(x))", "sin(cos(y))")),
         ):
             with self.subTest(source=source):
-                formula = parse_formula(source, optimize_render_order=True)
+                formula = parse_formula(source, optimize_for_rendering=True)
                 relation = formula.constraints[0]
                 self.assertEqual(formula.source, source)
                 self.assertEqual((ast.unparse(relation.left), ast.unparse(relation.right)), expected)
@@ -119,10 +119,39 @@ class ProductionRendererTests(unittest.TestCase):
         ):
             with self.subTest(source=source, point=point):
                 value = _formula_relation(
-                    parse_formula(source, optimize_render_order=True),
+                    parse_formula(source, optimize_for_rendering=True),
                     *(renderer.ops.point(v) for v in point), renderer.ops,
                 )
                 self.assertEqual((value.lo, value.hi), expected)
+
+    def test_fractional_part_rewrite_is_scoped_and_exact(self):
+        import ast
+
+        from relgraph_render._engine.formulas.model import parse_formula
+        from relgraph_render._engine.proofs.core import _formula_relation
+
+        def lhs(source, *, active=True):
+            return parse_formula(source, optimize_for_rendering=active).constraints[0].left
+
+        for source in ("x-floor(x)=y", "3*y-floor(3*y)=x",
+                       "(x-floor(y)/2)-floor(x-floor(y)/2)=0"):
+            self.assertEqual(lhs(source).func.id, "mod")
+            self.assertIsInstance(lhs(source, active=False), ast.BinOp)
+
+        for source in ("x-floor(y)=0", "1/x-floor(1/x)=0",
+                       "(0.10000000000000001*x)-floor(0.1*x)=0",
+                       "sin(x)-floor(sin(x))=0"):
+            self.assertIsInstance(lhs(source), ast.BinOp)
+
+        renderer = ProgressiveRenderer(
+            "x=0", width=16, height=16,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        ops = renderer.ops
+        for point, expected in ((-2, 0), (-1.25, .75), (0, 0), (.75, .75), (2, 0)):
+            formula = parse_formula("x-floor(x)=y", optimize_for_rendering=True)
+            value = _formula_relation(formula, ops.point(point), ops.point(expected), ops)
+            self.assertEqual((value.lo, value.hi), (1, 1))
 
     def test_bounded_production_snapshots_and_counters(self):
         data = capture(os.environ["RELGRAPH_TEST_LIBRARY"])

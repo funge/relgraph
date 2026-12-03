@@ -310,7 +310,7 @@ def _peel_bounded_sine_order_operand(node: ast.expr) -> ast.expr | None:
     return None
 
 
-def parse_formula(source: str, *, optimize_render_order: bool = False) -> _Formula:
+def parse_formula(source: str, *, optimize_for_rendering: bool = False) -> _Formula:
     """Keep the canonical tree by default; the progressive renderer opts in."""
     alternatives = []
     for raw_alternative in raw._iter_raw_alternatives(source):
@@ -319,9 +319,9 @@ def parse_formula(source: str, *, optimize_render_order: bool = False) -> _Formu
             operator = relation.operator
             raw_left = _adopt_raw_expr(relation.left)
             raw_right = _adopt_raw_expr(relation.right)
-            simplified_left = _simplify_expr(raw_left)
-            simplified_right = _simplify_expr(raw_right)
-            if optimize_render_order and operator in {"<", ">"}:
+            simplified_left = _simplify_expr_impl(raw_left, None, optimize_for_rendering)
+            simplified_right = _simplify_expr_impl(raw_right, None, optimize_for_rendering)
+            if optimize_for_rendering and operator in {"<", ">"}:
                 inner_left = _peel_bounded_sine_order_operand(simplified_left)
                 inner_right = _peel_bounded_sine_order_operand(simplified_right)
                 if inner_left is not None and inner_right is not None:
@@ -447,10 +447,11 @@ def _simplify_expr(node: ast.expr) -> ast.expr:
 def _simplify_expr_impl(
     node: ast.expr,
     rewrites: list[str] | None,
+    optimize_for_rendering: bool = False,
 ) -> ast.expr:
     if isinstance(node, ast.BinOp):
-        left = _simplify_expr_impl(node.left, rewrites)
-        right = _simplify_expr_impl(node.right, rewrites)
+        left = _simplify_expr_impl(node.left, rewrites, optimize_for_rendering)
+        right = _simplify_expr_impl(node.right, rewrites, optimize_for_rendering)
         simplified = ast.BinOp(left=left, op=node.op, right=right)
         exact_rewrite = _exact_expression_rewrite(simplified)
         if exact_rewrite is not None:
@@ -458,16 +459,23 @@ def _simplify_expr_impl(
             if rewrites is not None:
                 rewrites.append(rule.name)
             return replacement
+        if optimize_for_rendering:
+            fractional = _fractional_part_replacement(simplified)
+            if fractional is not None:
+                return fractional
         return simplified
     if isinstance(node, ast.UnaryOp):
         return ast.UnaryOp(
             op=node.op,
-            operand=_simplify_expr_impl(node.operand, rewrites),
+            operand=_simplify_expr_impl(node.operand, rewrites, optimize_for_rendering),
         )
     if isinstance(node, ast.Call):
         simplified = ast.Call(
             func=node.func,
-            args=[_simplify_expr_impl(argument, rewrites) for argument in node.args],
+            args=[
+                _simplify_expr_impl(argument, rewrites, optimize_for_rendering)
+                for argument in node.args
+            ],
             keywords=[],
         )
         exact_rewrite = _exact_expression_rewrite(simplified)
@@ -478,8 +486,71 @@ def _simplify_expr_impl(
             rewrites.append(rule.name)
         if not rule.resimplify:
             return replacement
-        return _simplify_expr_impl(replacement, rewrites)
+        return _simplify_expr_impl(replacement, rewrites, optimize_for_rendering)
     return node
+
+
+def _fractional_part_replacement(node: ast.BinOp) -> ast.expr | None:
+    phase, floor = node.left, node.right
+    if not (
+        isinstance(node.op, ast.Sub)
+        and isinstance(floor, ast.Call)
+        and isinstance(floor.func, ast.Name)
+        and floor.func.id == "floor"
+        and len(floor.args) == 1
+        and not floor.keywords
+        and _is_total_single_valued_floor_phase(phase)
+        and _is_total_single_valued_floor_phase(floor.args[0])
+        and _ast_equivalent(phase, floor.args[0])
+    ):
+        return None
+    # For a finite real t, floor(t) is the unique integer with
+    # 0 <= t - floor(t) < 1. The modulo evaluator preserves this dependency
+    # directly, including for negative t and exact integer endpoints.
+    return ast.Call(
+        func=ast.Name(id="mod", ctx=ast.Load()),
+        args=[phase, ast.Constant(value=1)],
+        keywords=[],
+    )
+
+
+def _is_total_single_valued_floor_phase(root: ast.expr) -> bool:
+    """Recognize a small, total grammar over finite real coordinates."""
+    pending = [root]
+    visited = 0
+    while pending:
+        node = pending.pop()
+        visited += 1
+        if visited > 48:
+            return False
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            if type(node.value) is float and not math.isfinite(node.value):
+                return False
+        elif isinstance(node, ast.Name) and node.id in {"x", "y"}:
+            continue
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            pending.append(node.operand)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+            pending.extend((node.left, node.right))
+        elif (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Div)
+            and isinstance(node.right, ast.Constant)
+            and type(node.right.value) is int
+            and node.right.value != 0
+        ):
+            pending.append(node.left)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "floor"
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            pending.extend(node.args)
+        else:
+            return False
+    return True
 
 
 def _absolute_value_negation_operand(node: ast.expr) -> ast.expr | None:
