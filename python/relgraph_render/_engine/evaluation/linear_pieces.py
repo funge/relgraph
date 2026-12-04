@@ -13,6 +13,7 @@ from ..formulas.model import (
     _EXACT_DECIMAL_DENOMINATOR_ATTR,
     _EXACT_DECIMAL_NUMERATOR_ATTR,
     _bounded_numeric_constant,
+    _constant_integer,
     _expression_cache_key,
     _expression_cache_key_uncached,
     _Relation,
@@ -4333,7 +4334,7 @@ _SINGLETON_REPEAT_DECLINES = frozenset({
 
 @dataclass(frozen=True)
 class _LinearPieceNonabsence:
-    """A local completed attempt, never a truth decision."""
+    """A box-local reason to skip the singleton absence retry, not a decision."""
 
     relation: _Relation
     roots: tuple[ast.AST, ast.AST]
@@ -4341,7 +4342,8 @@ class _LinearPieceNonabsence:
     sources: tuple[str, str]
     extent: tuple[str, str, str, str]
     ops: _IntervalOps
-    attempt: _LinearPieceAttempt
+    # No attempt means directed point probes certified mixed truth.
+    attempt: _LinearPieceAttempt | None
     decline: str | None = None
 
 
@@ -4369,7 +4371,9 @@ def _linear_piece_reuse_nonabsence(
         and (float(x.lo).hex(), float(x.hi).hex(), float(y.lo).hex(), float(y.hi).hex())
         == evidence.extent
         and (
-            _linear_piece_active(evidence.attempt)
+            evidence.decline is None
+            if evidence.attempt is None
+            else _linear_piece_active(evidence.attempt)
             if evidence.decline is None
             else evidence.decline in _SINGLETON_REPEAT_DECLINES
             and not _linear_piece_active(evidence.attempt)
@@ -4443,6 +4447,31 @@ def _linear_piece_has_mixed_truth(
     return False
 
 
+def _is_bounded_trig_sign_product(relation: _Relation) -> bool:
+    """Limit the extra point probes to strict sign tests of small trig products."""
+    if relation.operator not in ("<", ">") or _constant_integer(relation.right) != 0:
+        return False
+    todo = [relation.left]
+    factors = 0
+    while todo:
+        node = todo.pop()
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            if len(todo) + factors >= 7:
+                return False
+            todo.extend((node.left, node.right))
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ("sin", "cos")
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            factors += 1
+        else:
+            return False
+    return 3 <= factors <= 8
+
+
 def _linear_piece_refinement(
     relation: _Relation,
     x: _CInterval,
@@ -4471,6 +4500,21 @@ def _linear_piece_refinement(
         if sources is not None
         else None
     )
+    # Tupper SIGGRAPH 2001 §9 motivates directed point witnesses. Here they
+    # only rule out a uniform claim in this same closed box: one certified
+    # true point rules out absence and one false point rules out uniform truth.
+    # The original pixel witness/absence machinery still owns all decisions.
+    if (
+        receipt is not None
+        and sources is not None
+        and extent is not None
+        and _is_bounded_trig_sign_product(relation)
+        and _linear_piece_has_mixed_truth(relation, x, y, ops)
+    ):
+        receipt.append(
+            _LinearPieceNonabsence(relation, roots, operator, sources, extent, ops, None)
+        )
+        return comparison
     attempt = _linear_piece_attempt(roots, x, y, ops)
     if attempt is None:
         return comparison

@@ -226,6 +226,59 @@ class ProductionRendererTests(unittest.TestCase):
                     )
                     self.assertEqual(build.call_count, 1)
 
+    def test_mixed_trig_product_only_suppresses_uniform_attempt(self):
+        from unittest.mock import patch
+        from relgraph_render._engine.evaluation import linear_pieces as pieces
+        from relgraph_render._engine.formulas.model import parse_formula
+        from relgraph_render._engine.intervals.core import _BOOL_MAYBE
+
+        def renderer():
+            return ProgressiveRenderer(
+                "x=0", width=16, height=16,
+                library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+            )
+
+        owner, other = renderer(), renderer()
+        ops = owner.ops
+        r = parse_formula("sin(x)*cos(y)*cos(x+y)>0").alternatives[0][0]
+        x, y = ops.make(-.25, .25), ops.make(-.125, .125)
+        receipt = []
+        with patch.object(pieces, "_linear_piece_attempt", return_value=None) as build:
+            out = pieces._linear_piece_refinement(r, x, y, ops, True, _BOOL_MAYBE, receipt)
+            self.assertEqual((out.lo, out.hi), (0, 1))
+            build.assert_not_called()
+            self.assertEqual(len(receipt), 1)
+            self.assertIsNone(receipt[0].attempt)
+            local = receipt[:]
+            self.assertFalse(pieces._linear_piece_alternative_is_absent(
+                (r,), x, y, ops, receipt=local,
+            ))
+            build.assert_not_called()
+
+            for constraints, xx, evaluator in (
+                ((r,), ops.make(-.25, .375), ops),
+                ((r,), x, other.ops),
+                ((r, r), x, ops),
+            ):
+                self.assertFalse(pieces._linear_piece_reuse_nonabsence(
+                    receipt[:], constraints, xx, y, evaluator,
+                ))
+
+            for source, lo, hi in (
+                ("sin(x)*cos(y)*cos(x+y)>0", .125, .25),
+                ("sin(1/x)*cos(y)*cos(x+y)>0", 0., 0.),
+                ("sin(x)*cos(y)>0", -.25, .25),
+                ("sin(x)*cos(y)*cos(x+y)>=0", -.25, .25),
+            ):
+                with self.subTest(source=source, bounds=(lo, hi)):
+                    other_relation = parse_formula(source).alternatives[0][0]
+                    pieces._linear_piece_refinement(
+                        other_relation, ops.make(lo, hi), y, ops, True, _BOOL_MAYBE, receipt,
+                    )
+                    build.assert_called_once()
+                    build.reset_mock()
+                    self.assertEqual(receipt, [])
+
     def test_circle_mask_against_exact_cell_geometry(self):
         renderer = ProgressiveRenderer(
             "x*x+y*y = 1",
