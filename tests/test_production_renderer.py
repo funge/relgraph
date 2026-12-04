@@ -79,6 +79,69 @@ class AxisCoverAdmissionTests(unittest.TestCase):
 
 
 class ProductionRendererTests(unittest.TestCase):
+    def test_regional_floor_deferral_retains_productive_joint_proof(self):
+        from unittest.mock import patch
+
+        from relgraph_render._engine.proofs import core
+        from relgraph_render.logic import Ternary
+        from relgraph_render.traversal import _Region
+
+        # floor(y) is 0; the outer floor is 0 or 1. For 0, atan2 is 0;
+        # for 1, cosine is below 0.8. Neither choice satisfies both terms.
+        source = "cos(floor(x+floor(y)))>.8; atan2(floor(x+floor(y)),1)>.5"
+        bounds = (0.97, 1.03, 0.1, 0.2)
+        for retained, expected in (
+            (True, Ternary.ABSENT),
+            (False, Ternary.UNDECIDED),
+        ):
+            with self.subTest(retained=retained):
+                renderer = ProgressiveRenderer(
+                    source, bounds=bounds, width=4, height=4, preview=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                self.assertEqual(len(renderer.formula.shared_floor_sites), 2)
+                x, y = renderer._region_intervals(_Region(0, 4, 0, 4))
+                behavior = (
+                    {"wraps": core._shared_floor_formula_is_absent}
+                    if retained
+                    else {"return_value": False}
+                )
+                with patch.object(
+                    core, "_shared_floor_formula_is_absent", **behavior
+                ) as floor_cases:
+                    actual = renderer._classify_box(
+                        x, y, allow_existence_proof=False,
+                        defer_shared_floor_cases=True,
+                    )
+                self.assertEqual(actual, expected)
+                floor_cases.assert_called_once()
+
+    def test_regional_floor_deferral_does_not_skip_pixel_fallback(self):
+        from unittest.mock import patch
+
+        from relgraph_render._engine.proofs import core
+        from relgraph_render.logic import Ternary
+
+        source = "sin(floor(x))+cos(floor(y))>sin(floor(y))+cos(floor(x))"
+        for defer, expected_calls in ((True, 0), (False, 1)):
+            with self.subTest(defer=defer):
+                renderer = ProgressiveRenderer(
+                    source, width=4, height=4, preview=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                self.assertEqual(len(renderer.formula.shared_floor_sites), 2)
+                x, y = (renderer.ops.make(0.99, 1.01) for _ in range(2))
+                with patch.object(
+                    core, "_shared_floor_formula_is_absent",
+                    wraps=core._shared_floor_formula_is_absent,
+                ) as floor_cases:
+                    actual = renderer._classify_box(
+                        x, y, allow_existence_proof=False,
+                        defer_shared_floor_cases=defer,
+                    )
+                self.assertEqual(actual, Ternary.UNDECIDED)
+                self.assertEqual(floor_cases.call_count, expected_calls)
+
     def test_strict_nested_sine_order_rewrite(self):
         import ast
 

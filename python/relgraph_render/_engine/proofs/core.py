@@ -89,6 +89,7 @@ def _formula_relation(
     section_samples: _SectionSamples | None = None,
     preview: bool = False,
     defer_optional_pieces: bool = False,
+    defer_shared_floor_cases: bool = False,
 ) -> _CBoolInterval:
     result = _BOOL_FALSE
     for alternative in self.alternatives:
@@ -113,6 +114,14 @@ def _formula_relation(
         not preview
         and not _bool_is_false(result)
         and self.shared_floor_sites
+        # Preserve cross-constraint rejection and the cheaper one-site pass.
+        # Only the interactive superpixel caller requests this deferral.
+        and not (
+            defer_shared_floor_cases
+            and len(self.shared_floor_sites) > 1
+            and len(self.alternatives) == 1
+            and len(self.alternatives[0]) == 1
+        )
         and _shared_floor_formula_is_absent(self, x, y, ops)
     ):
         return _BOOL_FALSE

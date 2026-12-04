@@ -1313,6 +1313,7 @@ class ProgressiveRenderer:
                     allow_mod_phase_section_absence=False,
                     whole_cover_preview=preflight,
                     profile_source="early_region_preflight" if preflight else "region",
+                    defer_shared_floor_cases=not work.region.is_pixel,
                     trace_context=self._pending_polygon_context,
                 )
             except BaseException:
@@ -2849,6 +2850,7 @@ class ProgressiveRenderer:
             profile_source="region",
             trace_context=trace_context,
             defer_optional_pieces=pieces is not None and pieces.deferred,
+            defer_shared_floor_cases=self._interactive,
         )
         if pieces is not None:
             pieces.observe(state)
@@ -4182,6 +4184,7 @@ class ProgressiveRenderer:
         witness_y: _CInterval | None = None,
         profile_source: str = "classify",
         defer_optional_pieces: bool = False,
+        defer_shared_floor_cases: bool = False,
         trace_context: _ClassificationTraceContext | None = None,
         pixel_job_index: int | None = None,
     ) -> Ternary:
@@ -4406,6 +4409,7 @@ class ProgressiveRenderer:
                 section_samples=section_samples,
                 allow_mod_phase_section_absence=allow_mod_phase_section_absence,
                 defer_optional_pieces=defer_optional_pieces,
+                defer_shared_floor_cases=defer_shared_floor_cases,
             )
             self._record_phase_elapsed("relation_eval", perf_counter() - relation_start)
             direct_state = _cells.interval_cell_state(relation, has_witness=has_witness)
