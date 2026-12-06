@@ -31,6 +31,7 @@ class Renderer:
         self.ops = SimpleNamespace(_cooperative_wait_seconds=0.0)
         self.data = bytes([2, 2])
         self.calls = []
+        self.rasters = []
         self.failure = None
         self.current = SimpleNamespace(
             pending_regions=1,
@@ -50,7 +51,9 @@ class Renderer:
         return self.current
 
     def snapshot(self):
-        return Raster(2, 1, (-1.0, 1.0, -1.0, 1.0), self.data)
+        raster = Raster(2, 1, (-1.0, 1.0, -1.0, 1.0), self.data)
+        self.rasters.append(raster)
+        return raster
 
     def refine_budget(self, **kwargs):
         self.calls.append(kwargs)
@@ -142,6 +145,24 @@ assert not any(n == 'graphing' or n.startswith('graphing.') for n in sys.modules
         s.close()
         with self.assertRaises(ProgressiveSessionClosedError):
             s.snapshot()
+
+    def test_advance_commits_exactly_one_immutable_raster(self):
+        for interactive in (False, True):
+            with self.subTest(interactive=interactive):
+                renderer = Renderer()
+                renderer._interactive = interactive
+                s = session(renderer)
+                initial = renderer.rasters[0]
+                yielded = s.advance(Budget(0))
+                self.assertIs(yielded.raster, renderer.rasters[1])
+                self.assertEqual(len(renderer.rasters), 2)
+                done = s.advance(Budget(2))
+                self.assertIs(done.raster, renderer.rasters[2])
+                self.assertEqual(len(renderer.rasters), 3)
+                self.assertEqual(done.state, State.COMPLETE)
+                self.assertEqual(initial.data, bytes((2, 2)))
+                self.assertEqual(yielded.raster.data, initial.data)
+                self.assertEqual(done.raster.data, bytes((0, 1)))
 
     def test_interruption_returns_prior_safe_snapshot_and_no_retry(self):
         renderer = Renderer()

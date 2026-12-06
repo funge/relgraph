@@ -118,7 +118,7 @@ class _PythonRendererSession:
         self._last_advance_stats = None
         try:
             if self._renderer._interactive:
-                self._renderer.refine_budget(
+                raster = self._renderer.refine_budget(
                     max_regions=budget.max_classifications,
                     max_boxes=budget.max_classifications,
                     max_work_quanta=budget.max_classifications,
@@ -127,7 +127,7 @@ class _PythonRendererSession:
                     else budget.time_budget_seconds,
                 )
             else:
-                self._renderer.refine_budget(
+                raster = self._renderer.refine_budget(
                     max_regions=(budget.max_classifications if advance_regions else 0),
                     max_boxes=(0 if advance_regions else budget.max_classifications),
                     time_budget_seconds=math.inf
@@ -146,7 +146,9 @@ class _PythonRendererSession:
         self._record_frontier(stats)
         if self._state_from(stats) is ProgressiveSessionState.ACTIVE:
             self._budget_yields += 1
-        return self._snapshot_from(stats)
+        # refine_budget already froze the raster. Statistics are a read,
+        # so commit that same raster only after the advance succeeds.
+        return self._snapshot_from(stats, raster=raster)
 
     def record_paused_wait(self, seconds: float) -> None:
         """Owner-only accounting; does not inspect a live in-flight proof."""
@@ -187,7 +189,9 @@ class _PythonRendererSession:
     def close(self) -> None:
         self._closed = True
 
-    def _snapshot_from(self, stats: RendererStats) -> ProgressiveSessionSnapshot:
+    def _snapshot_from(
+        self, stats: RendererStats, *, raster: Raster | None = None
+    ) -> ProgressiveSessionSnapshot:
         present_outcomes = (
             stats.direct_present_classifications
             + stats.semantic_chart_proofs
@@ -220,7 +224,7 @@ class _PythonRendererSession:
         snapshot = ProgressiveSessionSnapshot(
             state=state,
             provenance=self._provenance,
-            raster=self._renderer.snapshot(),
+            raster=self._renderer.snapshot() if raster is None else raster,
             counts=counts,
             phase=ProgressiveSessionPhase(self._renderer._render_phase),
         )
