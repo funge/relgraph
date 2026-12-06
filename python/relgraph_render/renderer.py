@@ -4266,7 +4266,9 @@ class ProgressiveRenderer:
                     and not whole_cover_preview
                     and phase.supports_alternative_pruning
                 ):
-                    state, certificate = phase.classify_with_certificate(x, y, wx, wy)
+                    state, certificate = phase.classify_with_certificate(
+                        x, y, wx, wy, tighten_phase_range=True
+                    )
                     live_phase_alternatives = phase.active_alternatives(
                         certificate, x, y
                     )

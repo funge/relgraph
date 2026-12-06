@@ -220,6 +220,53 @@ class PhaseLifecycleTests(unittest.TestCase):
             all(c.kwargs.get("live_phase_alternatives") is None for c in fold.call_args_list)
         )
 
+    def test_centered_phase_excludes_a_correlated_target(self):
+        source = (
+            "sin((x+sin(y))*(sin(x)+y))="
+            "cos(sin((sin(x)+cos(y))*(sin(y)-cos(x))))"
+        )
+        p = self.make_session(source)._renderer._trig_phase_proof
+        self.assertIsNotNone(p)
+        x, y = p._ops.make(4, 133 / 32), p._ops.make(2, 69 / 32)
+        state, cert = p.classify_with_certificate(x, y, None, None)
+        self.assertEqual(Ternary.UNDECIDED, state)
+        self.assertIsNotNone(cert)
+        self.assertEqual(1, len(cert.targets))
+        state, cert = p.classify_with_certificate(
+            x, y, None, None, tighten_phase_range=True
+        )
+        self.assertEqual(Ternary.ABSENT, state)
+        self.assertIsNone(cert)
+
+    def test_centered_phase_keeps_a_surviving_negative_target(self):
+        source = (
+            "sin((x-sin(y))*(sin(x)-y))="
+            "cos(sin((sin(x)+cos(y))*(sin(y)-cos(x))))"
+        )
+        p = self.make_session(source)._renderer._trig_phase_proof
+        self.assertIsNotNone(p)
+        x, y = p._ops.make(69 / 16, 557 / 128), p._ops.make(2, 261 / 128)
+        state, cert = p.classify_with_certificate(
+            x, y, None, None, tighten_phase_range=True
+        )
+        self.assertEqual(Ternary.UNDECIDED, state)
+        self.assertIsNotNone(cert)
+        self.assertEqual(1, len(cert.targets))
+        self.assertLess(cert.targets[0][1].hi, 0)
+
+    def test_centered_phase_does_not_attempt_sqrt_or_nonfinite_bounds(self):
+        p = self.make_session()._renderer._trig_phase_proof
+        self.assertIsNotNone(p)
+        x, y = p._ops.make(0, 2), p._ops.make(0, 2)
+        self.assertIsNone(p._centered_range(x, y, 0))
+        self.assertEqual(
+            p.classify_with_certificate(x, y, None, None),
+            p.classify_with_certificate(x, y, None, None, tighten_phase_range=True),
+        )
+        total = self.make_session("sin(x)=cos(y)")._renderer._trig_phase_proof
+        self.assertIsNotNone(total)
+        self.assertIsNone(total._centered_range(total._ops.make(0, math.inf), y, 0))
+
     def test_unusable_inheritance_falls_back_to_full_child_classifier(self):
         r, owner = self.cover_owner()
         root, = r._pixel_jobs[owner]

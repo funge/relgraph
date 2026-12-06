@@ -372,6 +372,95 @@ class _TrigPhaseProof:
                         targets.append((i, target))
         return targets
 
+    def _centered_range(
+        self, x: _CInterval, y: _CInterval, index: int
+    ) -> _CInterval | None:
+        """Enclose a smooth phase on its original closed outer box."""
+        cx, cy = x.lo / 2 + x.hi / 2, y.lo / 2 + y.hi / 2
+        if not (
+            math.isfinite(cx)
+            and math.isfinite(cy)
+            and x.lo <= cx <= x.hi
+            and y.lo <= cy <= y.hi
+        ):
+            return None
+        steps = self._root_steps[index]
+        # The phase runner also admits sqrt, but this contractor deliberately
+        # does not reason about its derivative or one-sided endpoints.
+        if any(op == "sqrt" for _, op, _, _ in steps):
+            return None
+        ops = self._ops
+        px, py = ops.point(cx), ops.point(cy)
+        size = len(self._steps)
+        bounds = [x, y] + [x] * size
+        point = [px, py] + [px] * size
+        if not self._execute(bounds, steps) or not self._execute(point, steps):
+            return None
+        zero, one = ops.point(0), ops.point(1)
+        dx, dy = [one, zero] + [zero] * size, [zero, one] + [zero] * size
+
+        # Directed automatic differentiation encloses each partial throughout
+        # the outer box, not just at the center.
+        for j, op, a, b in steps:
+            if op == "constant":
+                continue
+            if op in ("add", "sub"):
+                combine = self._binary[op]
+                dx[j], dy[j] = combine(dx[a], dx[b]), combine(dy[a], dy[b])
+            elif op == "mul":
+                dx[j] = ops.add(ops.mul(bounds[a], dx[b]), ops.mul(bounds[b], dx[a]))
+                dy[j] = ops.add(ops.mul(bounds[a], dy[b]), ops.mul(bounds[b], dy[a]))
+            else:
+                if op == "sin":
+                    factor = ops.cos(bounds[a])
+                elif op == "cos":
+                    factor = ops.neg(ops.sin(bounds[a]))
+                elif op == "square":
+                    factor = ops.add(bounds[a], bounds[a])
+                elif op == "neg":
+                    factor = ops.neg(one)
+                else:
+                    return None
+                dx[j], dy[j] = ops.mul(factor, dx[a]), ops.mul(factor, dy[a])
+            if not all(
+                math.isfinite(v.lo) and math.isfinite(v.hi) and v.lo <= v.hi
+                for v in (dx[j], dy[j])
+            ):
+                return None
+
+        # The segment from the center to any point stays in the box; the
+        # gradient enclosure along that segment justifies the linear bound.
+        root = self._roots[index][0]
+        value = ops.add(
+            point[root],
+            ops.add(
+                ops.mul(dx[root], ops.sub(x, px)),
+                ops.mul(dy[root], ops.sub(y, py)),
+            ),
+        )
+        if not (
+            math.isfinite(value.lo) and math.isfinite(value.hi) and value.lo <= value.hi
+        ):
+            return None
+        return value
+
+    def _centered_targets(
+        self, targets: _PhaseTargets, x: _CInterval, y: _CInterval
+    ) -> _PhaseTargets:
+        # The ordinary phase screen always runs first. Bound the extra work
+        # and keep any target that a centered enclosure cannot exclude.
+        if not 0 < len(targets) <= 4:
+            return targets
+        ranges: dict[int, _CInterval | None] = {}
+        keep = []
+        for index, target in targets:
+            if index not in ranges:
+                ranges[index] = self._centered_range(x, y, index)
+            bound = ranges[index]
+            if bound is None or (bound.lo <= target.hi and target.lo <= bound.hi):
+                keep.append((index, target))
+        return keep
+
     def _classify_targets(
         self,
         targets: _PhaseTargets,
@@ -411,6 +500,7 @@ class _TrigPhaseProof:
         witness_y: _CInterval | None,
         *,
         region_parent: _PhaseCertificate | None = None,
+        tighten_phase_range: bool = False,
     ) -> tuple[Ternary | None, _PhaseCertificate | None]:
         targets = (
             None
@@ -421,6 +511,8 @@ class _TrigPhaseProof:
             targets = self._candidate_targets(x, y)
         if targets is None:
             return None, None
+        if tighten_phase_range:
+            targets = self._centered_targets(targets, x, y)
         state = self._classify_targets(targets, x, y, witness_x, witness_y)
         certificate = (
             _PhaseCertificate(self._certificate_owner, (x.lo, x.hi, y.lo, y.hi),
