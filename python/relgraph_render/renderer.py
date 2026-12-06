@@ -250,6 +250,12 @@ class _ClassificationTraceContext:
     queue_length: int
 
 
+@dataclass(slots=True)
+class _PhaseRegionAttempt:
+    parent: _PhaseCertificate | None
+    certificate: _PhaseCertificate | None = None
+
+
 class _SignChangeProofSource(IntEnum):
     NONE = 0
     SEMANTIC_CHART = 1
@@ -484,6 +490,7 @@ class ProgressiveRenderer:
         )
         self._pending_regions = deque([_Region(0, self.width, 0, self.height)])
         self._next_regions: deque[_Region] = deque()
+        self._phase_region_parents: dict[_Region, _PhaseCertificate] = {}
         self._linear_polygon_prepare_failed = False
         self._linear_polygon_batch_regions: list[_Region] | None = None
         self._linear_polygon_batch_position = 0
@@ -2743,6 +2750,12 @@ class ProgressiveRenderer:
         region: _Region,
         trace_context: _ClassificationTraceContext | None,
     ) -> None:
+        phase = self._trig_phase_proof
+        phase_attempt = (
+            _PhaseRegionAttempt(self._phase_region_parents.pop(region, None))
+            if self._interactive and phase is not None and phase.supports_region_inheritance
+            else None
+        )
         if self._interactive and all(
             self._data[row * self.width + col] != Ternary.UNDECIDED
             for row in range(region.y0, region.y1)
@@ -2778,6 +2791,7 @@ class ProgressiveRenderer:
                         # A valid covering schedule, not an inferred outcome.
                         # Keep visited-wave/zero-yield behavior and real caches.
                         self._region_subdivisions += 1
+                        self._remember_phase_region_parents(children, phase_attempt)
                         self._next_regions.extend(children)
                         return
                     break
@@ -2795,6 +2809,7 @@ class ProgressiveRenderer:
                 witness_y=wy,
                 allow_mod_phase_section_absence=False,
                 profile_source="region_pixel",
+                phase_region_attempt=phase_attempt,
                 trace_context=trace_context,
             )
             record_index = self._classification_record_since(record_marker)
@@ -2848,6 +2863,7 @@ class ProgressiveRenderer:
             allow_existence_proof=False,
             allow_mod_phase_section_absence=False,
             profile_source="region",
+            phase_region_attempt=phase_attempt,
             trace_context=trace_context,
             defer_optional_pieces=pieces is not None and pieces.deferred,
             defer_shared_floor_cases=self._interactive,
@@ -2859,9 +2875,9 @@ class ProgressiveRenderer:
             if not phase_first and self._try_linear_polygon_region(region, trace_context):
                 return
             self._region_subdivisions += 1
-            self._next_regions.extend(
-                _split_region(region, dependency=self._formula_dependency)
-            )
+            children = _split_region(region, dependency=self._formula_dependency)
+            self._remember_phase_region_parents(children, phase_attempt)
+            self._next_regions.extend(children)
         else:
             resolved = (
                 self._region_unknown_count(region)
@@ -2871,6 +2887,21 @@ class ProgressiveRenderer:
             cleared = self._paint(region, state)
             self._region_wave_resolved_pixels += resolved
             self._record_classification_clearance(record_index, cleared)
+
+    def _remember_phase_region_parents(
+        self, children: list[_Region], attempt: _PhaseRegionAttempt | None
+    ) -> None:
+        if attempt is None:
+            return
+        certificate = attempt.certificate or attempt.parent
+        # This is optional work reduction, not part of traversal ownership.
+        if (
+            certificate is not None
+            and len(certificate.targets) <= 64
+            and len(self._phase_region_parents) + len(children) <= 65_536
+        ):
+            for child in children:
+                self._phase_region_parents[child] = certificate
 
     def _tile_owner_available(
         self,
@@ -4186,6 +4217,7 @@ class ProgressiveRenderer:
         defer_optional_pieces: bool = False,
         defer_shared_floor_cases: bool = False,
         trace_context: _ClassificationTraceContext | None = None,
+        phase_region_attempt: _PhaseRegionAttempt | None = None,
         pixel_job_index: int | None = None,
     ) -> Ternary:
         start = perf_counter()
@@ -4220,6 +4252,12 @@ class ProgressiveRenderer:
                     state, certificate = phase.classify_with_certificate(x, y, wx, wy)
                     self._phase_cover_parent = (
                         (owner, certificate) if certificate is not None else None
+                    )
+                elif phase_region_attempt is not None:
+                    state, phase_region_attempt.certificate = (
+                        phase.classify_with_certificate(
+                            x, y, wx, wy, region_parent=phase_region_attempt.parent
+                        )
                     )
                 else:
                     state = phase.classify(x, y, wx, wy)

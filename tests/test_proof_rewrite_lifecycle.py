@@ -121,6 +121,56 @@ class PhaseLifecycleTests(unittest.TestCase):
         invalid = first._ops.make(float("nan"), float("nan"))
         self.assertIsNone(first.restrict_certificate(parent, invalid, child))
 
+    def test_sparse_region_reuses_only_targets_certified_on_its_parent(self):
+        source = (
+            "sin(x)=cos(y) or sin(x+1)=cos(y) or "
+            "sin(x+2)=cos(y) or sin(x+3)=cos(y)"
+        )
+        phase = self.make_session(source)._renderer._trig_phase_proof
+        other = self.make_session(source)._renderer._trig_phase_proof
+        self.assertIsNotNone(phase)
+        self.assertIsNotNone(other)
+        ops = phase._ops
+        for center in (math.pi / 2, -3 * math.pi / 2):
+            with self.subTest(center=center):
+                x = ops.make(center - 0.17, center + 0.13)
+                y = ops.make(-0.015, 0.015)
+                state, parent = phase.classify_with_certificate(x, y, None, None)
+                self.assertEqual(Ternary.UNDECIDED, state)
+                self.assertIsNotNone(parent)
+                self.assertEqual(2, len(parent.targets))
+                child = ops.make(center - 0.07, center + 0.08)
+                expected = phase.classify_with_certificate(child, y, child, y)
+                with patch.object(phase, "_candidate_targets", side_effect=AssertionError):
+                    actual = phase.classify_with_certificate(
+                        child, y, child, y, region_parent=parent
+                    )
+                self.assertEqual(expected, actual)
+                self.assertEqual(Ternary.PRESENT, actual[0])
+
+                # A lattice value touching one ULP-wide outer box cannot be
+                # pruned, regardless of the sign of the target index.
+                target = parent.targets[0][1]
+                exact_target = ops.make(target.lo, target.hi)
+                zero = ops.point(0)
+                boundary_state, boundary_certificate = phase.classify_with_certificate(
+                    exact_target, zero, None, None, region_parent=parent
+                )
+                self.assertEqual(Ternary.UNDECIDED, boundary_state)
+                self.assertIsNotNone(boundary_certificate)
+                self.assertEqual(2, len(boundary_certificate.targets))
+
+                widened = ops.make(center - 0.27, center + 0.08)
+                self.assertIsNone(phase._restrict_region_targets(parent, widened, y))
+                self.assertIsNone(other._restrict_region_targets(parent, child, y))
+                with patch.object(
+                    phase, "_candidate_targets", wraps=phase._candidate_targets
+                ) as full:
+                    phase.classify_with_certificate(
+                        widened, y, None, None, region_parent=parent
+                    )
+                    full.assert_called_once_with(widened, y)
+
     def test_unusable_inheritance_falls_back_to_full_child_classifier(self):
         r, owner = self.cover_owner()
         root, = r._pixel_jobs[owner]

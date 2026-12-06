@@ -155,6 +155,7 @@ class _TrigPhaseProof:
             for root, _ in self._roots
         )
         self._certificate_owner = object()
+        self._sparse_steps = lru_cache(maxsize=2048)(self._make_sparse_steps)
         self._point_slots = lru_cache(maxsize=2048)(self._new_point_slots)
         self._scope: (
             tuple[
@@ -166,6 +167,38 @@ class _TrigPhaseProof:
             ]
             | None
         ) = None
+
+    @property
+    def supports_region_inheritance(self) -> bool:
+        """Avoid the extra bookkeeping on small phase programs."""
+        return len(self._roots) >= 8
+
+    def _make_sparse_steps(
+        self, roots: tuple[int, ...]
+    ) -> tuple[tuple[int, str, int, int], ...]:
+        needed = {step[0] for root in roots for step in self._root_steps[root]}
+        return tuple(step for step in self._steps if step[0] in needed)
+
+    def _restrict_region_targets(
+        self, parent: _PhaseCertificate, x: _CInterval, y: _CInterval
+    ) -> _PhaseTargets | None:
+        if parent.owner is not self._certificate_owner:
+            return None
+        x0, x1, y0, y1 = parent.bounds
+        if not (x0 <= x.lo <= x.hi <= x1 and y0 <= y.lo <= y.hi <= y1):
+            return None
+        roots = tuple(dict.fromkeys(index for index, _ in parent.targets))
+        if len(roots) * 3 > 2 * len(self._roots):
+            return None  # The full DAG is cheaper when most roots remain.
+        values = [x, y] + [x] * len(self._steps)
+        if not self._execute(values, self._sparse_steps(roots)):
+            return None
+        return [
+            (index, target)
+            for index, target in parent.targets
+            if (value := values[self._roots[index][0]]).lo <= target.hi
+            and target.lo <= value.hi
+        ]
 
     def prepare_scope(self, x: _CInterval, y: _CInterval) -> bool:
         """Admit a finite rectangle and cache its small target catalogs.
@@ -344,8 +377,16 @@ class _TrigPhaseProof:
         y: _CInterval,
         witness_x: _CInterval | None,
         witness_y: _CInterval | None,
+        *,
+        region_parent: _PhaseCertificate | None = None,
     ) -> tuple[Ternary | None, _PhaseCertificate | None]:
-        targets = self._candidate_targets(x, y)
+        targets = (
+            None
+            if region_parent is None
+            else self._restrict_region_targets(region_parent, x, y)
+        )
+        if targets is None:
+            targets = self._candidate_targets(x, y)
         if targets is None:
             return None, None
         state = self._classify_targets(targets, x, y, witness_x, witness_y)
