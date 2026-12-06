@@ -1,19 +1,29 @@
 # Copyright (c) 2026 John Funge
 # SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
+
 import ast
 import math
 from bisect import bisect_left
 from dataclasses import dataclass
+from enum import Enum, auto
 from functools import lru_cache
+
 from ..evaluation.context import _IntervalOps
-from ..formulas.model import _Formula, _absolute_value_argument, _constant_integer
+from ..formulas.model import _absolute_value_argument, _constant_integer, _Formula
 from ..intervals.kernel import _CInterval
 from ..intervals.logic import Ternary
 
 # Adjacent binary64 values enclosing mathematical pi.
 _PI_LO = float.fromhex("0x1.921fb54442d18p+1")
 _PI_HI = float.fromhex("0x1.921fb54442d19p+1")
+_PHASE_MAGNITUDE_LIMIT = 2**20
+
+
+class _PhaseScope(Enum):
+    DECLINED = auto()
+    LOCAL_ONLY = auto()
+    CACHED = auto()
 
 
 def _call(node: ast.AST, name: str) -> ast.expr | None:
@@ -232,26 +242,31 @@ class _TrigPhaseProof:
             and target.lo <= value.hi
         ]
 
-    def prepare_scope(self, x: _CInterval, y: _CInterval) -> bool:
-        """Admit a finite rectangle and cache its small target catalogs.
+    def prepare_scope(self, x: _CInterval, y: _CInterval) -> _PhaseScope:
+        """Distinguish a wide catalog from an invalid proof domain.
 
-        A target outside the enclosing rectangle's phase range cannot occur
-        in a contained cell; a classifier called elsewhere uses a fresh range.
+        For a valid scope with too many targets, try the existing directed
+        target enumeration on each smaller box. It keeps the same per-box
+        cap and issues no certificate when that cap is exceeded.
         """
+        self._scope = None
         phases = self._eval(x, y)
-        if phases is None:
-            return False
+        if phases is None or any(
+            max(abs(value.lo), abs(value.hi)) > _PHASE_MAGNITUDE_LIMIT
+            for value in phases
+        ):
+            return _PhaseScope.DECLINED
         catalogs = []
         for (_, period), value in zip(self._roots, phases, strict=True):
             indices = _target_indices(value, period)
             if indices is None:
-                return False
+                return _PhaseScope.LOCAL_ONLY
             targets = tuple(
                 self._ops.pi_multiple(2 * period * k + 1, 2) for k in indices
             )
             catalogs.append((tuple(t.hi for t in targets), targets))
         self._scope = (x.lo, x.hi, y.lo, y.hi, tuple(catalogs))
-        return True
+        return _PhaseScope.CACHED
 
     def _eval(self, x: _CInterval, y: _CInterval) -> tuple[_CInterval, ...] | None:
         values = [x, y] + [x] * len(self._steps)
@@ -546,7 +561,7 @@ class _TrigPhaseProof:
 
 def _target_indices(value: _CInterval, period: int) -> range | None:
     """Enclose the lattice index using directed quotient/subtraction bounds."""
-    if max(abs(value.lo), abs(value.hi)) > 2**20:
+    if max(abs(value.lo), abs(value.hi)) > _PHASE_MAGNITUDE_LIMIT:
         return None
     lo = math.nextafter(value.lo / (_PI_HI if value.lo >= 0 else _PI_LO), -math.inf)
     hi = math.nextafter(value.hi / (_PI_LO if value.hi >= 0 else _PI_HI), math.inf)

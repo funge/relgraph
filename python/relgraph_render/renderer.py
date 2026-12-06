@@ -137,6 +137,7 @@ from relgraph_render.waves import (
 from relgraph_render._engine.proofs import core as _proofs
 from relgraph_render._engine.proofs.rewrites import (
     _PhaseCertificate,
+    _PhaseScope,
     _TrigPhaseProof,
     _compile_phase_program,
 )
@@ -392,10 +393,11 @@ class ProgressiveRenderer:
             trig_phase = _compile_phase_program(self.formula)
             if trig_phase is not None:
                 phase_proof = _TrigPhaseProof(trig_phase, self.ops)
-                if phase_proof.prepare_scope(
+                scope = phase_proof.prepare_scope(
                     self.ops.make(self._x_edges[0][0], self._x_edges[-1][1]),
                     self.ops.make(self._y_edges[0][0], self._y_edges[-1][1]),
-                ):
+                )
+                if scope is not _PhaseScope.DECLINED:
                     self._trig_phase_proof = phase_proof
         self._formula_dependency = _formula_dependency(self.formula, self.ops)
         self._data = bytearray([Ternary.UNDECIDED] * (self.width * self.height))

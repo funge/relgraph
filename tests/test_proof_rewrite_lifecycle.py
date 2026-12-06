@@ -4,11 +4,13 @@
 
 import math
 import os
-from decimal import Decimal
 import unittest
+from decimal import Decimal
 from threading import Event, Thread
 from unittest.mock import patch
 
+from relgraph_render._engine.intervals.logic import Ternary
+from relgraph_render._engine.proofs import core
 from relgraph_render.backend import PythonProgressiveSessionBackend
 from relgraph_render.contract import (
     ProgressiveSessionAdvance,
@@ -17,8 +19,6 @@ from relgraph_render.contract import (
     ProgressiveSessionScheduling,
     ProgressiveSessionState,
 )
-from relgraph_render._engine.intervals.logic import Ternary
-from relgraph_render._engine.proofs import core
 
 _WAVE = "abs(sin(sqrt(x^2+y^2)))=abs(cos(x))"
 
@@ -27,13 +27,15 @@ _WAVE = "abs(sin(sqrt(x^2+y^2)))=abs(cos(x))"
     os.environ.get("RELGRAPH_TEST_LIBRARY"), "explicit native kernel required"
 )
 class PhaseLifecycleTests(unittest.TestCase):
-    def make_session(self, source=_WAVE, control=None, width=16, height=16):
+    def make_session(
+        self, source=_WAVE, control=None, width=16, height=16, bounds=(-4, 4, -4, 4)
+    ):
         session = PythonProgressiveSessionBackend(
             os.environ["RELGRAPH_TEST_LIBRARY"]
         ).create(
             ProgressiveSessionRequest(
                 source,
-                bounds=(-4, 4, -4, 4),
+                bounds=bounds,
                 width=width,
                 height=height,
                 scheduling=ProgressiveSessionScheduling.PREVIEW_THEN_REFINE,
@@ -454,6 +456,74 @@ class PhaseLifecycleTests(unittest.TestCase):
     def test_partial_domain_admission_keeps_original_traversal(self):
         session = self.make_session("sin(sqrt(x))=cos(y)")
         self.assertIsNone(session._renderer._trig_phase_proof)
+
+    def test_wide_phase_still_requires_a_valid_domain_and_magnitude(self):
+        for formula, extent in (
+            ("sin(sqrt(x))=cos(y)", 80),
+            ("sin(x)=cos(y)", 2**21),
+        ):
+            with self.subTest(formula=formula):
+                session = self.make_session(formula, bounds=(-extent, extent, -4, 4))
+                self.assertIsNone(session._renderer._trig_phase_proof)
+
+    def test_local_phase_matches_exact_lattice_on_both_sides_of_cap(self):
+        # Each closed pixel intersects a solution iff one of x +/- y
+        # contains a lattice line (4k+1)*pi/2. Use scaled integers and
+        # independently bracket pi/2, including targets with k < 0.
+        pi2 = (0x1921FB54442D18, 0x1921FB54442D19)
+        for w, h, x, y, scale, cached in (
+            (128, 16, 17472, 2184, 256, True),  # 24 targets per root
+            (128, 16, 17536, 2192, 256, False),  # 25 targets per root
+            (48, 24, 29184, 384, 384, False),  # non-dyadic cell edges
+        ):
+            with self.subTest(width=w, x=x, y=y, cached=cached):
+                session = self.make_session(
+                    "sin(x)=cos(y)",
+                    width=w,
+                    height=h,
+                    bounds=(-x / scale, x / scale, -y / scale, y / scale),
+                )
+                r = session._renderer
+                proof = r._trig_phase_proof
+                self.assertIsNotNone(proof)
+                self.assertEqual(proof._scope is not None, cached)
+                if not cached:
+                    # No proof from the full-width box; smaller boxes alone
+                    # regain the optimization.
+                    self.assertIsNone(
+                        proof._candidate_targets(
+                            r.ops.make(-x / scale, x / scale),
+                            r.ops.make(-y / scale, y / scale),
+                        )
+                    )
+
+                targets = [
+                    sorted(endpoint * (4 * k + 1) * scale for endpoint in pi2)
+                    for k in range(-32, 33)
+                ]
+                dx, dy = 2 * x // w, 2 * y // h
+                expected = bytearray()
+                for row in range(h):
+                    yl = -y + row * dy
+                    yh = yl + dy
+                    for col in range(w):
+                        xl = -x + col * dx
+                        xh = xl + dx
+                        hit = False
+                        for lo, hi in ((xl + yl, xh + yh), (xl - yh, xh - yl)):
+                            lo, hi = lo << 52, hi << 52
+                            for a, b in targets:
+                                if b < lo or a > hi:
+                                    continue
+                                self.assertTrue(lo < a <= b < hi)
+                                hit = True
+                        expected.append(int(hit))
+                for _ in range(1000):
+                    snap = session.advance(ProgressiveSessionAdvance(128))
+                    if snap.state != ProgressiveSessionState.ACTIVE:
+                        break
+                self.assertEqual(snap.state, ProgressiveSessionState.COMPLETE)
+                self.assertEqual(snap.raster.data, bytes(expected))
 
     def test_unsupported_alternatives_and_large_grids_keep_stock_route(self):
         for source, width, height in (
