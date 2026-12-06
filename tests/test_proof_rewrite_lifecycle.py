@@ -18,6 +18,7 @@ from relgraph_render.contract import (
     ProgressiveSessionState,
 )
 from relgraph_render._engine.intervals.logic import Ternary
+from relgraph_render._engine.proofs import core
 
 _WAVE = "abs(sin(sqrt(x^2+y^2)))=abs(cos(x))"
 
@@ -170,6 +171,54 @@ class PhaseLifecycleTests(unittest.TestCase):
                         widened, y, None, None, region_parent=parent
                     )
                     full.assert_called_once_with(widened, y)
+
+    def test_phase_rich_mask_retains_alternatives_sharing_roots(self):
+        # The first two alternatives have identical phase roots. A survivor
+        # must retain both original relations, not just the first root owner.
+        source = "sin(x)=cos(y) or cos(y)=sin(x) or sin(x+2)=cos(y)"
+        r = self.make_session(source)._renderer
+        phase = r._trig_phase_proof
+        self.assertIsNotNone(phase)
+        other = self.make_session(source)._renderer._trig_phase_proof
+        self.assertIsNotNone(other)
+        for center in (math.pi / 2, -3 * math.pi / 2):
+            with self.subTest(center=center):
+                x = r.ops.make(center - 0.02, center + 0.02)
+                y = r.ops.make(-0.012, 0.012)
+                state, cert = phase.classify_with_certificate(x, y, None, None)
+                self.assertEqual(Ternary.UNDECIDED, state)
+                self.assertEqual(0b011, phase.active_alternatives(cert, x, y))
+                self.assertIsNone(other.active_alternatives(cert, x, y))
+                wide = r.ops.make(center - 0.03, center + 0.02)
+                self.assertIsNone(phase.active_alternatives(cert, wide, y))
+                self.assertIsNone(phase.active_alternatives(None, x, y))
+                stock = r._classify_box(x, y, allow_existence_proof=False)
+                with patch.object(
+                    core, "_formula_relation", wraps=core._formula_relation
+                ) as fold:
+                    got = r._classify_box(
+                        x, y, allow_existence_proof=False, profile_source="pixel_box"
+                    )
+                self.assertEqual(stock, got)
+                self.assertIn(
+                    0b011, [c.kwargs.get("live_phase_alternatives") for c in fold.call_args_list]
+                )
+
+    def test_unadmitted_partial_formula_does_not_prune_other_alternatives(self):
+        source = "sin(sqrt(x))=cos(y) or sin(x+1)=cos(y) or sin(x+2)=cos(y)"
+        r = self.make_session(source)._renderer
+        self.assertIsNone(r._trig_phase_proof)
+        x, y = r.ops.make(-2, -1), r.ops.make(0.2, 0.3)
+        with patch.object(
+            core, "_formula_relation", wraps=core._formula_relation
+        ) as fold:
+            r._classify_box(
+                x, y, allow_existence_proof=False, profile_source="pixel_box"
+            )
+        self.assertTrue(fold.called)
+        self.assertTrue(
+            all(c.kwargs.get("live_phase_alternatives") is None for c in fold.call_args_list)
+        )
 
     def test_unusable_inheritance_falls_back_to_full_child_classifier(self):
         r, owner = self.cover_owner()

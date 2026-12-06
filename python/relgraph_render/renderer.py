@@ -4229,6 +4229,7 @@ class ProgressiveRenderer:
         )
         state: Ternary | None = None
         proof_path: str | None = None
+        live_phase_alternatives: int | None = None
         try:
             proof_x = x if witness_x is None else self.ops.intersect(x, witness_x)
             proof_y = y if witness_y is None else self.ops.intersect(y, witness_y)
@@ -4258,6 +4259,16 @@ class ProgressiveRenderer:
                         phase.classify_with_certificate(
                             x, y, wx, wy, region_parent=phase_region_attempt.parent
                         )
+                    )
+                elif (
+                    profile_source == "pixel_box"
+                    and not cheap_only
+                    and not whole_cover_preview
+                    and phase.supports_alternative_pruning
+                ):
+                    state, certificate = phase.classify_with_certificate(x, y, wx, wy)
+                    live_phase_alternatives = phase.active_alternatives(
+                        certificate, x, y
                     )
                 else:
                     state = phase.classify(x, y, wx, wy)
@@ -4393,6 +4404,7 @@ class ProgressiveRenderer:
                     allow_periodic_absence=False,
                     allow_deep_periodic_absence=False,
                     allow_mod_phase_section_absence=False,
+                    live_phase_alternatives=live_phase_alternatives,
                 )
                 self._record_phase_elapsed(
                     "direct_relation_eval",
@@ -4448,6 +4460,7 @@ class ProgressiveRenderer:
                 allow_mod_phase_section_absence=allow_mod_phase_section_absence,
                 defer_optional_pieces=defer_optional_pieces,
                 defer_shared_floor_cases=defer_shared_floor_cases,
+                live_phase_alternatives=live_phase_alternatives,
             )
             self._record_phase_elapsed("relation_eval", perf_counter() - relation_start)
             direct_state = _cells.interval_cell_state(relation, has_witness=has_witness)

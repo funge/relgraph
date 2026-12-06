@@ -90,9 +90,22 @@ def _formula_relation(
     preview: bool = False,
     defer_optional_pieces: bool = False,
     defer_shared_floor_cases: bool = False,
+    live_phase_alternatives: int | None = None,
 ) -> _CBoolInterval:
     result = _BOOL_FALSE
-    for alternative in self.alternatives:
+    alternatives = self.alternatives
+    if (
+        live_phase_alternatives is not None
+        and 0 < live_phase_alternatives < (1 << len(alternatives)) - 1
+        and not preview
+        and not self.shared_floor_sites
+    ):
+        alternatives = tuple(
+            alternative
+            for i, alternative in enumerate(alternatives)
+            if live_phase_alternatives & (1 << i)
+        )
+    for alternative in alternatives:
         result = _bool_or(
             result,
             _alternative_relation(

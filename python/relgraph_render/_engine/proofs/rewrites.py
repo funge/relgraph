@@ -51,6 +51,7 @@ class _Decline(Exception):
 class _PhaseProgram:
     instructions: tuple[tuple[str, int, int], ...]
     roots: tuple[tuple[int, int], ...]
+    alternative_root_masks: tuple[int, ...]
 
 
 def _compile_phase_program(formula: _Formula) -> _PhaseProgram | None:
@@ -101,7 +102,8 @@ def _compile_phase_program(formula: _Formula) -> _PhaseProgram | None:
                 return intern(op, compile_expr(arg_node, depth + 1))
         raise _Decline
 
-    roots = {}
+    roots: dict[tuple[int, int], int] = {}
+    alternative_root_masks = []
     try:
         for alternative in formula.alternatives:
             if len(alternative) != 1 or alternative[0].operator not in ("=", "=="):
@@ -111,11 +113,16 @@ def _compile_phase_program(formula: _Formula) -> _PhaseProgram | None:
                 return None
             a, b, period = pair
             i, j = compile_expr(a), compile_expr(b)
-            roots[intern("sub", i, j), period] = None
-            roots[intern("add", i, j), period] = None
+            difference = (intern("sub", i, j), period)
+            summation = (intern("add", i, j), period)
+            a_index = roots.setdefault(difference, len(roots))
+            b_index = roots.setdefault(summation, len(roots))
+            alternative_root_masks.append((1 << a_index) | (1 << b_index))
     except _Decline:
         return None
-    return _PhaseProgram(tuple(instructions), tuple(roots))
+    return _PhaseProgram(
+        tuple(instructions), tuple(roots), tuple(alternative_root_masks)
+    )
 
 
 type _PhaseTargets = list[tuple[int, _CInterval]]
@@ -135,6 +142,7 @@ class _TrigPhaseProof:
     def __init__(self, program: _PhaseProgram, ops: _IntervalOps) -> None:
         self._ops = ops
         self._roots = program.roots
+        self._alternative_root_masks = program.alternative_root_masks
         self._instructions = program.instructions[2:]
         self._steps = tuple(
             (i, op, a, b) for i, (op, a, b) in enumerate(self._instructions, 2)
@@ -172,6 +180,30 @@ class _TrigPhaseProof:
     def supports_region_inheritance(self) -> bool:
         """Avoid the extra bookkeeping on small phase programs."""
         return len(self._roots) >= 8
+
+    @property
+    def supports_alternative_pruning(self) -> bool:
+        return len(self._alternative_root_masks) >= 3
+
+    def active_alternatives(
+        self, certificate: _PhaseCertificate | None, x: _CInterval, y: _CInterval
+    ) -> int | None:
+        """Select original OR branches that could reach a phase target."""
+        if (
+            certificate is None
+            or certificate.owner is not self._certificate_owner
+            or certificate.bounds != (x.lo, x.hi, y.lo, y.hi)
+        ):
+            return None
+        active_roots = 0
+        for root, _ in certificate.targets:
+            active_roots |= 1 << root
+        active = 0
+        for i, mask in enumerate(self._alternative_root_masks):
+            if active_roots & mask:
+                active |= 1 << i
+        all_alternatives = (1 << len(self._alternative_root_masks)) - 1
+        return active if 0 < active < all_alternatives else None
 
     def _make_sparse_steps(
         self, roots: tuple[int, ...]
