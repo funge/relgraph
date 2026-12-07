@@ -122,10 +122,10 @@ run_mode() {
         ASAN_OPTIONS=$asan_options \
         UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1} \
         CC="$compiler" CFLAGS="$cflags" \
-        LDFLAGS="$ldflags" make BUILD_DIR="$build_dir" test
+        LDFLAGS="$ldflags" make BUILD_DIR="$build_dir" check-brand-copy test-c
     else
         CC="$compiler" CFLAGS="$cflags" \
-        LDFLAGS="$ldflags" make BUILD_DIR="$build_dir" test
+        LDFLAGS="$ldflags" make BUILD_DIR="$build_dir" check-brand-copy test-c
     fi
     echo "mode_seconds=$((SECONDS - started))"
 }

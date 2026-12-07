@@ -167,25 +167,25 @@ clean:
 
 .PHONY: test-parser
 test-parser:
-	PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_parser.py
+	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_parser.py
 
 .PHONY: test-evaluation
-test-evaluation:
-	PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_bounded_cache.py
-	PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_ray_candidate_cache.py
-	PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_branches.py
-	PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_definedness.py
-	PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_value_algebra.py
-	PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_numeric_evaluation.py
-	PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_rational_discrete.py
-	PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_dispatch.py
-	PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_cells.py
-	PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_render_session.py
-	PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_render_traversal.py
-	PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_pixel_refinement.py
-	PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_waves.py
-	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_production_renderer.py
-	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_proof_rewrite_lifecycle.py
-	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_chord_search.py
-	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_ray_reflection.py
-	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(KERNEL_ROOT)/python" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_formula_reflection.py
+test-evaluation: $(SHARED_LIB)
+	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_bounded_cache.py
+	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_ray_candidate_cache.py
+	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_branches.py
+	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_definedness.py
+	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_value_algebra.py
+	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_numeric_evaluation.py
+	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_rational_discrete.py
+	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_dispatch.py
+	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_cells.py
+	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_render_session.py
+	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_render_traversal.py
+	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_pixel_refinement.py
+	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_waves.py
+	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_production_renderer.py
+	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_proof_rewrite_lifecycle.py
+	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_chord_search.py
+	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_ray_reflection.py
+	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_formula_reflection.py
