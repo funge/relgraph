@@ -645,9 +645,78 @@ static void test_independent_periodic_oracles_and_numeric_context(void)
     assert(fesetround(saved_round) == 0);
 }
 
+static void test_quadrant_prefilter_and_signed_zero_boundaries(void)
+{
+    const double half_pi = test_pi() / 2.0;
+    const double two_pi = test_pi() * 2.0;
+    const int modes[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    const int saved_round = fegetround();
+
+    /* Mixed signed-zero intervals preserve distinct endpoint zero signs on
+     * non-normalizing monotone operators (tan and cbrt). */
+    const gi_interval mixed_zero = gi_interval_make(-0.0, 0.0);
+    const gi_interval tan_zero = gi_trans_tan(mixed_zero);
+    const gi_interval cbrt_zero = gi_trans_cbrt(mixed_zero);
+    assert_same_double(tan_zero.lo, -0.0);
+    assert_same_double(tan_zero.hi, 0.0);
+    assert_same_double(cbrt_zero.lo, -0.0);
+    assert_same_double(cbrt_zero.hi, 0.0);
+
+    /* Equal nonzero endpoint bounds (both upper bounds round to 1.0 without
+     * crossing the extremum, and both lower bounds equal on symmetric intervals). */
+    const gi_interval near_peak = gi_interval_make(
+        -0x1.921fb54443118p+8, -0x1.921fb54442d28p+8);
+    const gi_interval symmetric_cos = gi_interval_make(-0.5, 0.5);
+    const gi_interval symmetric_neg = gi_interval_make(test_pi() - 0.5, test_pi() + 0.5);
+
+    const gi_interval boundary_boxes[] = {
+        near_peak,
+        symmetric_cos,
+        symmetric_neg,
+        {1.569, 1.57},
+        {1.57, nextafter(half_pi, -INFINITY)},
+        {nextafter(half_pi, -INFINITY), half_pi},
+        {half_pi, nextafter(half_pi, INFINITY)},
+        {-nextafter(half_pi, INFINITY), -half_pi},
+        {-1.57, -1.569},
+        {0.0, nextafter(two_pi, -INFINITY)},
+        {0.0, two_pi},
+        {0.0, nextafter(two_pi, INFINITY)},
+        {6.28318528, 6.28318533},
+        {nextafter(0x1p20, -INFINITY), 0x1p20},
+        {0x1p20, nextafter(0x1p20, INFINITY)},
+        {-nextafter(0x1p20, INFINITY), -0x1p20},
+        {-0x1p20, -nextafter(0x1p20, -INFINITY)},
+    };
+
+    for (size_t m = 0; m < sizeof modes / sizeof modes[0]; ++m) {
+        assert(fesetround(modes[m]) == 0);
+        assert_contains(gi_trans_cos(near_peak), cos(near_peak.lo));
+        assert(gi_trans_cos(near_peak).hi == 1.0);
+        assert(gi_trans_cos(symmetric_cos).hi == 1.0);
+        assert(gi_trans_cos(symmetric_cos).lo > 0.87 && gi_trans_cos(symmetric_cos).lo < 0.88);
+        assert(gi_trans_cos(symmetric_neg).lo == -1.0);
+        assert(gi_trans_cos(symmetric_neg).hi < -0.87);
+
+        for (size_t i = 0; i < sizeof boundary_boxes / sizeof boundary_boxes[0]; ++i) {
+            check_trig_independent(boundary_boxes[i]);
+            const gi_interval t = gi_trans_tan(boundary_boxes[i]);
+            const gi_bool_interval td = gi_trans_tan_defined(boundary_boxes[i]);
+            assert(!gi_interval_is_empty(t));
+            if (td.lo && td.hi) {
+                assert(isfinite(t.lo) && isfinite(t.hi));
+            } else {
+                assert(t.lo == -INFINITY && t.hi == INFINITY);
+            }
+        }
+    }
+    assert(fesetround(saved_round) == 0);
+}
+
 int main(void)
 {
     test_independent_periodic_oracles_and_numeric_context();
+    test_quadrant_prefilter_and_signed_zero_boundaries();
     test_elementary_unary_directed_bounds();
     test_point_sin_cos_match_directed_mpfr();
     test_sin_point_zero();

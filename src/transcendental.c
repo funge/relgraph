@@ -2,48 +2,194 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+#define MPFR_USE_EXTENSION 1
+
 #include "graphing/transcendental.h"
 
-#include <stdint.h>
 #include <math.h>
 #include <mpfr.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 enum {
-    GI_MPFR_PRECISION = 256
+    GI_MPFR_PRECISION = 256,
+    GI_MPFR_LIMBS = (GI_MPFR_PRECISION - 1) / GMP_NUMB_BITS + 1,
+    GI_QUADRANT_COS_MAX = 1u << 0,
+    GI_QUADRANT_SIN_MAX = 1u << 1,
+    GI_QUADRANT_COS_MIN = 1u << 2,
+    GI_QUADRANT_SIN_MIN = 1u << 3,
+    GI_QUADRANT_TAN_POLE = GI_QUADRANT_SIN_MAX | GI_QUADRANT_SIN_MIN
 };
 
 static const double GI_TRIG_CERTIFIED_ABS_MAX = 0x1p40;
+static const double GI_TRIG_FAST_QUADRANT_MAX = 0x1p20;
 static const uint64_t GI_MAX_EXACT_INTEGER_BASE = UINT64_C(9007199254740992);
+
+typedef struct {
+    bool initialized;
+    double neg_pi_lo;
+    double pos_pi_hi;
+    mp_limb_t zero_limbs[GI_MPFR_LIMBS];
+    mp_limb_t pi_lo_limbs[GI_MPFR_LIMBS];
+    mp_limb_t pi_hi_limbs[GI_MPFR_LIMBS];
+    mp_limb_t two_pi_lo_limbs[GI_MPFR_LIMBS];
+    mp_limb_t two_pi_hi_limbs[GI_MPFR_LIMBS];
+    mp_limb_t half_pi_lo_limbs[GI_MPFR_LIMBS];
+    mp_limb_t half_pi_hi_limbs[GI_MPFR_LIMBS];
+    mp_limb_t neg_half_pi_lo_limbs[GI_MPFR_LIMBS];
+    mp_limb_t neg_half_pi_hi_limbs[GI_MPFR_LIMBS];
+    mpfr_t zero;
+    mpfr_t pi_lo;
+    mpfr_t pi_hi;
+    mpfr_t two_pi_lo;
+    mpfr_t two_pi_hi;
+    mpfr_t half_pi_lo;
+    mpfr_t half_pi_hi;
+    mpfr_t neg_half_pi_lo;
+    mpfr_t neg_half_pi_hi;
+} gi_pi_constants;
+
+static _Thread_local gi_pi_constants gi_tls_pi;
+
+static const gi_pi_constants *gi_get_pi_constants(void)
+{
+    if (gi_tls_pi.initialized) {
+        return &gi_tls_pi;
+    }
+
+    mpfr_custom_init(gi_tls_pi.zero_limbs, GI_MPFR_PRECISION);
+    mpfr_custom_init(gi_tls_pi.pi_lo_limbs, GI_MPFR_PRECISION);
+    mpfr_custom_init(gi_tls_pi.pi_hi_limbs, GI_MPFR_PRECISION);
+    mpfr_custom_init(gi_tls_pi.two_pi_lo_limbs, GI_MPFR_PRECISION);
+    mpfr_custom_init(gi_tls_pi.two_pi_hi_limbs, GI_MPFR_PRECISION);
+    mpfr_custom_init(gi_tls_pi.half_pi_lo_limbs, GI_MPFR_PRECISION);
+    mpfr_custom_init(gi_tls_pi.half_pi_hi_limbs, GI_MPFR_PRECISION);
+    mpfr_custom_init(gi_tls_pi.neg_half_pi_lo_limbs, GI_MPFR_PRECISION);
+    mpfr_custom_init(gi_tls_pi.neg_half_pi_hi_limbs, GI_MPFR_PRECISION);
+
+    mpfr_custom_init_set(
+        gi_tls_pi.zero, MPFR_NAN_KIND, 0, GI_MPFR_PRECISION, gi_tls_pi.zero_limbs);
+    mpfr_custom_init_set(
+        gi_tls_pi.pi_lo, MPFR_NAN_KIND, 0, GI_MPFR_PRECISION, gi_tls_pi.pi_lo_limbs);
+    mpfr_custom_init_set(
+        gi_tls_pi.pi_hi, MPFR_NAN_KIND, 0, GI_MPFR_PRECISION, gi_tls_pi.pi_hi_limbs);
+    mpfr_custom_init_set(
+        gi_tls_pi.two_pi_lo,
+        MPFR_NAN_KIND,
+        0,
+        GI_MPFR_PRECISION,
+        gi_tls_pi.two_pi_lo_limbs);
+    mpfr_custom_init_set(
+        gi_tls_pi.two_pi_hi,
+        MPFR_NAN_KIND,
+        0,
+        GI_MPFR_PRECISION,
+        gi_tls_pi.two_pi_hi_limbs);
+    mpfr_custom_init_set(
+        gi_tls_pi.half_pi_lo,
+        MPFR_NAN_KIND,
+        0,
+        GI_MPFR_PRECISION,
+        gi_tls_pi.half_pi_lo_limbs);
+    mpfr_custom_init_set(
+        gi_tls_pi.half_pi_hi,
+        MPFR_NAN_KIND,
+        0,
+        GI_MPFR_PRECISION,
+        gi_tls_pi.half_pi_hi_limbs);
+    mpfr_custom_init_set(
+        gi_tls_pi.neg_half_pi_lo,
+        MPFR_NAN_KIND,
+        0,
+        GI_MPFR_PRECISION,
+        gi_tls_pi.neg_half_pi_lo_limbs);
+    mpfr_custom_init_set(
+        gi_tls_pi.neg_half_pi_hi,
+        MPFR_NAN_KIND,
+        0,
+        GI_MPFR_PRECISION,
+        gi_tls_pi.neg_half_pi_hi_limbs);
+
+    mpfr_set_ui(gi_tls_pi.zero, 0, MPFR_RNDN);
+    mpfr_const_pi(gi_tls_pi.pi_lo, MPFR_RNDD);
+    mpfr_const_pi(gi_tls_pi.pi_hi, MPFR_RNDU);
+    mpfr_mul_ui(gi_tls_pi.two_pi_lo, gi_tls_pi.pi_lo, 2, MPFR_RNDD);
+    mpfr_mul_ui(gi_tls_pi.two_pi_hi, gi_tls_pi.pi_hi, 2, MPFR_RNDU);
+    mpfr_div_ui(gi_tls_pi.half_pi_lo, gi_tls_pi.pi_lo, 2, MPFR_RNDD);
+    mpfr_div_ui(gi_tls_pi.half_pi_hi, gi_tls_pi.pi_hi, 2, MPFR_RNDU);
+    mpfr_neg(gi_tls_pi.neg_half_pi_lo, gi_tls_pi.half_pi_hi, MPFR_RNDD);
+    mpfr_neg(gi_tls_pi.neg_half_pi_hi, gi_tls_pi.half_pi_lo, MPFR_RNDU);
+
+    gi_tls_pi.pos_pi_hi = mpfr_get_d(gi_tls_pi.pi_hi, MPFR_RNDU);
+    gi_tls_pi.neg_pi_lo = -gi_tls_pi.pos_pi_hi;
+    gi_tls_pi.initialized = true;
+    return &gi_tls_pi;
+}
 
 static gi_interval gi_trans_full_unit_range(void)
 {
     return gi_interval_make(-1.0, 1.0);
 }
 
-static gi_interval gi_trans_point_sin_or_cos(double x, bool sine)
+static double gi_double_min_signed(double a, double b)
+{
+    if (a < b) {
+        return a;
+    }
+    if (b < a) {
+        return b;
+    }
+    if (a == 0.0) {
+        return (signbit(a) || signbit(b)) ? -0.0 : 0.0;
+    }
+    return a;
+}
+
+static double gi_double_max_signed(double a, double b)
+{
+    if (a > b) {
+        return a;
+    }
+    if (b > a) {
+        return b;
+    }
+    if (a == 0.0) {
+        return (signbit(a) && signbit(b)) ? -0.0 : 0.0;
+    }
+    return a;
+}
+
+/* Evaluate a unary MPFR operation at one finite binary64 point and return
+ * outward binary64 bounds. For regular nonzero 256-bit results, MPFR's ternary
+ * status lets mpfr_nextabove form the upward 256-bit neighbor without a second
+ * transcendental evaluation. */
+static gi_interval gi_mpfr_unary_point_bounds(
+    double x,
+    int (*operation)(mpfr_ptr, mpfr_srcptr, mpfr_rnd_t),
+    bool normalize_zero)
 {
     double lo;
     double hi;
-    mpfr_t argument;
-    mpfr_t result;
+    MPFR_DECL_INIT(argument, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(result, GI_MPFR_PRECISION);
 
-    mpfr_init2(argument, GI_MPFR_PRECISION);
-    mpfr_init2(result, GI_MPFR_PRECISION);
     mpfr_set_d(argument, x, MPFR_RNDN);
-    if (sine) {
-        mpfr_sin(result, argument, MPFR_RNDD);
-        lo = mpfr_get_d(result, MPFR_RNDD);
-        mpfr_sin(result, argument, MPFR_RNDU);
-        hi = mpfr_get_d(result, MPFR_RNDU);
-    } else {
-        mpfr_cos(result, argument, MPFR_RNDD);
-        lo = mpfr_get_d(result, MPFR_RNDD);
-        mpfr_cos(result, argument, MPFR_RNDU);
-        hi = mpfr_get_d(result, MPFR_RNDU);
+    const int inexact = operation(result, argument, MPFR_RNDD);
+    lo = mpfr_get_d(result, MPFR_RNDD);
+    if (inexact < 0 && mpfr_regular_p(result)) {
+        mpfr_nextabove(result);
+    } else if (inexact != 0) {
+        operation(result, argument, MPFR_RNDU);
     }
-    mpfr_clear(argument);
-    mpfr_clear(result);
+    hi = mpfr_get_d(result, MPFR_RNDU);
+    if (normalize_zero) {
+        if (lo == 0.0) {
+            lo = 0.0;
+        }
+        if (hi == 0.0) {
+            hi = 0.0;
+        }
+    }
     return gi_interval_make(lo, hi);
 }
 
@@ -55,57 +201,75 @@ static bool gi_trans_requires_fallback_range(gi_interval x)
     return fabs(x.lo) > GI_TRIG_CERTIFIED_ABS_MAX || fabs(x.hi) > GI_TRIG_CERTIFIED_ABS_MAX;
 }
 
-static void gi_set_pi_bounds(mpfr_t pi_lo, mpfr_t pi_hi)
+/* Fast binary64 pre-filter for multiples of pi/2 in [x.lo, x.hi] when
+ * |x| <= 2^20. Under every IEEE-754 rounding mode, |x * INV_HALF_PI - (2/pi)*x|
+ * is strictly below 2^-30, so +/- 2^-28 strictly brackets (2/pi)*x. Whenever
+ * either endpoint lies near an integer multiple of pi/2 or the width lies near
+ * 2*pi, return false so the caller falls back to 256-bit MPFR. */
+static bool gi_fast_quadrant_scan(
+    gi_interval x,
+    unsigned int *quadrant_mask,
+    bool *full_period)
 {
-    mpfr_const_pi(pi_lo, MPFR_RNDD);
-    mpfr_const_pi(pi_hi, MPFR_RNDU);
-}
+    static const double INV_HALF_PI = 0x1.45f306dc9c883p-1;
+    static const double EPS = 0x1p-28;
 
-static void gi_set_two_pi_bounds(mpfr_t period_lo, mpfr_t period_hi)
-{
-    mpfr_t pi_lo;
-    mpfr_t pi_hi;
-
-    mpfr_init2(pi_lo, GI_MPFR_PRECISION);
-    mpfr_init2(pi_hi, GI_MPFR_PRECISION);
-
-    gi_set_pi_bounds(pi_lo, pi_hi);
-    mpfr_mul_ui(period_lo, pi_lo, 2, MPFR_RNDD);
-    mpfr_mul_ui(period_hi, pi_hi, 2, MPFR_RNDU);
-
-    mpfr_clear(pi_lo);
-    mpfr_clear(pi_hi);
-}
-
-static void gi_set_half_pi_bounds(mpfr_t phase_lo, mpfr_t phase_hi, int sign)
-{
-    mpfr_t pi_lo;
-    mpfr_t pi_hi;
-    mpfr_t half_lo;
-    mpfr_t half_hi;
-
-    mpfr_init2(pi_lo, GI_MPFR_PRECISION);
-    mpfr_init2(pi_hi, GI_MPFR_PRECISION);
-    mpfr_init2(half_lo, GI_MPFR_PRECISION);
-    mpfr_init2(half_hi, GI_MPFR_PRECISION);
-
-    mpfr_const_pi(pi_lo, MPFR_RNDD);
-    mpfr_const_pi(pi_hi, MPFR_RNDU);
-    mpfr_div_ui(half_lo, pi_lo, 2, MPFR_RNDD);
-    mpfr_div_ui(half_hi, pi_hi, 2, MPFR_RNDU);
-
-    if (sign > 0) {
-        mpfr_set(phase_lo, half_lo, MPFR_RNDD);
-        mpfr_set(phase_hi, half_hi, MPFR_RNDU);
-    } else {
-        mpfr_neg(phase_lo, half_hi, MPFR_RNDD);
-        mpfr_neg(phase_hi, half_lo, MPFR_RNDU);
+    if (fabs(x.lo) > GI_TRIG_FAST_QUADRANT_MAX
+        || fabs(x.hi) > GI_TRIG_FAST_QUADRANT_MAX) {
+        return false;
     }
 
-    mpfr_clear(pi_lo);
-    mpfr_clear(pi_hi);
-    mpfr_clear(half_lo);
-    mpfr_clear(half_hi);
+    const double raw_width = x.hi - x.lo;
+    if (raw_width >= 6.28318532) {
+        *full_period = true;
+        *quadrant_mask = 0xFu;
+        return true;
+    }
+    if (raw_width > 6.28318529) {
+        return false;
+    }
+
+    int64_t k_lo;
+    if (x.lo == 0.0) {
+        k_lo = 0;
+    } else if (x.lo > 0.0 && x.lo < 1.57) {
+        k_lo = 1;
+    } else if (x.lo < 0.0 && x.lo > -1.57) {
+        k_lo = 0;
+    } else {
+        const double scaled_lo = x.lo * INV_HALF_PI;
+        const double c0 = ceil(scaled_lo - EPS);
+        const double c1 = ceil(scaled_lo + EPS);
+        if (c0 != c1) {
+            return false;
+        }
+        k_lo = (int64_t)c0;
+    }
+
+    int64_t k_hi;
+    if (x.hi == 0.0) {
+        k_hi = 0;
+    } else if (x.hi > 0.0 && x.hi < 1.57) {
+        k_hi = 0;
+    } else if (x.hi < 0.0 && x.hi > -1.57) {
+        k_hi = -1;
+    } else {
+        const double scaled_hi = x.hi * INV_HALF_PI;
+        const double f0 = floor(scaled_hi - EPS);
+        const double f1 = floor(scaled_hi + EPS);
+        if (f0 != f1) {
+            return false;
+        }
+        k_hi = (int64_t)f0;
+    }
+
+    unsigned int mask = 0u;
+    for (int64_t k = k_lo; k <= k_hi; ++k) {
+        mask |= 1u << (unsigned int)((uint64_t)k & 3u);
+    }
+    *full_period = false;
+    *quadrant_mask = mask;
+    return true;
 }
 
 static void gi_mpfr_min_into(mpfr_t target, const mpfr_t candidate)
@@ -122,6 +286,7 @@ static void gi_mpfr_max_into(mpfr_t target, const mpfr_t candidate)
     }
 }
 
+/* Requires 0 < period_lo <= period_hi. */
 static bool gi_interval_maybe_contains_phase_bounds(
     gi_interval x,
     const mpfr_t phase_lo,
@@ -129,29 +294,14 @@ static bool gi_interval_maybe_contains_phase_bounds(
     const mpfr_t period_lo,
     const mpfr_t period_hi)
 {
-    bool result;
-    mpfr_t arg_lo;
-    mpfr_t arg_hi;
-    mpfr_t numerator_lo;
-    mpfr_t numerator_hi;
-    mpfr_t q_lo;
-    mpfr_t q_hi;
-    mpfr_t candidate;
-    mpfr_t ceil_q_lo;
-    mpfr_t floor_q_hi;
-
-    mpfr_inits2(
-        GI_MPFR_PRECISION,
-        arg_lo,
-        arg_hi,
-        numerator_lo,
-        numerator_hi,
-        q_lo,
-        q_hi,
-        candidate,
-        ceil_q_lo,
-        floor_q_hi,
-        (mpfr_ptr)0);
+    MPFR_DECL_INIT(arg_lo, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(arg_hi, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(numerator_lo, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(numerator_hi, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(q_lo, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(q_hi, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(ceil_q_lo, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(floor_q_hi, GI_MPFR_PRECISION);
 
     mpfr_set_d(arg_lo, x.lo, MPFR_RNDN);
     mpfr_set_d(arg_hi, x.hi, MPFR_RNDN);
@@ -159,145 +309,91 @@ static bool gi_interval_maybe_contains_phase_bounds(
     mpfr_sub(numerator_lo, arg_lo, phase_hi, MPFR_RNDD);
     mpfr_sub(numerator_hi, arg_hi, phase_lo, MPFR_RNDU);
 
-    mpfr_div(q_lo, numerator_lo, period_lo, MPFR_RNDD);
-    mpfr_set(q_hi, q_lo, MPFR_RNDU);
-
-    mpfr_div(candidate, numerator_lo, period_hi, MPFR_RNDD);
-    gi_mpfr_min_into(q_lo, candidate);
-    mpfr_div(candidate, numerator_hi, period_lo, MPFR_RNDD);
-    gi_mpfr_min_into(q_lo, candidate);
-    mpfr_div(candidate, numerator_hi, period_hi, MPFR_RNDD);
-    gi_mpfr_min_into(q_lo, candidate);
-
-    mpfr_div(candidate, numerator_lo, period_lo, MPFR_RNDU);
-    gi_mpfr_max_into(q_hi, candidate);
-    mpfr_div(candidate, numerator_lo, period_hi, MPFR_RNDU);
-    gi_mpfr_max_into(q_hi, candidate);
-    mpfr_div(candidate, numerator_hi, period_lo, MPFR_RNDU);
-    gi_mpfr_max_into(q_hi, candidate);
-    mpfr_div(candidate, numerator_hi, period_hi, MPFR_RNDU);
-    gi_mpfr_max_into(q_hi, candidate);
+    mpfr_div(
+        q_lo,
+        numerator_lo,
+        mpfr_sgn(numerator_lo) >= 0 ? period_hi : period_lo,
+        MPFR_RNDD);
+    mpfr_div(
+        q_hi,
+        numerator_hi,
+        mpfr_sgn(numerator_hi) >= 0 ? period_lo : period_hi,
+        MPFR_RNDU);
 
     mpfr_ceil(ceil_q_lo, q_lo);
     mpfr_floor(floor_q_hi, q_hi);
-    result = mpfr_cmp(ceil_q_lo, floor_q_hi) <= 0;
-
-    mpfr_clears(
-        arg_lo,
-        arg_hi,
-        numerator_lo,
-        numerator_hi,
-        q_lo,
-        q_hi,
-        candidate,
-        ceil_q_lo,
-        floor_q_hi,
-        (mpfr_ptr)0);
-
-    return result;
+    return mpfr_cmp(ceil_q_lo, floor_q_hi) <= 0;
 }
 
-static bool gi_interval_maybe_contains_sine_phase(gi_interval x, int phase_sign)
+static bool gi_interval_maybe_contains_sine_phase(
+    gi_interval x,
+    int phase_sign,
+    const gi_pi_constants *pi)
 {
-    bool result;
-    mpfr_t phase_lo;
-    mpfr_t phase_hi;
-    mpfr_t period_lo;
-    mpfr_t period_hi;
-
-    mpfr_inits2(GI_MPFR_PRECISION, phase_lo, phase_hi, period_lo, period_hi, (mpfr_ptr)0);
-    gi_set_half_pi_bounds(phase_lo, phase_hi, phase_sign);
-    gi_set_two_pi_bounds(period_lo, period_hi);
-
-    result = gi_interval_maybe_contains_phase_bounds(x, phase_lo, phase_hi, period_lo, period_hi);
-
-    mpfr_clears(phase_lo, phase_hi, period_lo, period_hi, (mpfr_ptr)0);
-    return result;
-}
-
-static bool gi_interval_maybe_contains_cosine_phase(gi_interval x, int phase_sign)
-{
-    bool result;
-    mpfr_t phase_lo;
-    mpfr_t phase_hi;
-    mpfr_t period_lo;
-    mpfr_t period_hi;
-
-    mpfr_inits2(GI_MPFR_PRECISION, phase_lo, phase_hi, period_lo, period_hi, (mpfr_ptr)0);
     if (phase_sign > 0) {
-        mpfr_set_ui(phase_lo, 0, MPFR_RNDD);
-        mpfr_set_ui(phase_hi, 0, MPFR_RNDU);
-    } else {
-        gi_set_pi_bounds(phase_lo, phase_hi);
+        return gi_interval_maybe_contains_phase_bounds(
+            x, pi->half_pi_lo, pi->half_pi_hi, pi->two_pi_lo, pi->two_pi_hi);
     }
-    gi_set_two_pi_bounds(period_lo, period_hi);
+    return gi_interval_maybe_contains_phase_bounds(
+        x, pi->neg_half_pi_lo, pi->neg_half_pi_hi, pi->two_pi_lo, pi->two_pi_hi);
+}
 
-    result = gi_interval_maybe_contains_phase_bounds(x, phase_lo, phase_hi, period_lo, period_hi);
-
-    mpfr_clears(phase_lo, phase_hi, period_lo, period_hi, (mpfr_ptr)0);
-    return result;
+static bool gi_interval_maybe_contains_cosine_phase(
+    gi_interval x,
+    int phase_sign,
+    const gi_pi_constants *pi)
+{
+    if (phase_sign > 0) {
+        return gi_interval_maybe_contains_phase_bounds(
+            x, pi->zero, pi->zero, pi->two_pi_lo, pi->two_pi_hi);
+    }
+    return gi_interval_maybe_contains_phase_bounds(
+        x, pi->pi_lo, pi->pi_hi, pi->two_pi_lo, pi->two_pi_hi);
 }
 
 static bool gi_interval_maybe_contains_tangent_pole(gi_interval x)
 {
-    bool result;
-    mpfr_t phase_lo;
-    mpfr_t phase_hi;
-    mpfr_t period_lo;
-    mpfr_t period_hi;
+    unsigned int quadrant_mask = 0u;
+    bool full_period = false;
+    if (gi_fast_quadrant_scan(x, &quadrant_mask, &full_period)) {
+        return full_period || (quadrant_mask & GI_QUADRANT_TAN_POLE) != 0u;
+    }
 
-    mpfr_inits2(GI_MPFR_PRECISION, phase_lo, phase_hi, period_lo, period_hi, (mpfr_ptr)0);
-    gi_set_half_pi_bounds(phase_lo, phase_hi, 1);
-    gi_set_pi_bounds(period_lo, period_hi);
-
-    result = gi_interval_maybe_contains_phase_bounds(x, phase_lo, phase_hi, period_lo, period_hi);
-
-    mpfr_clears(phase_lo, phase_hi, period_lo, period_hi, (mpfr_ptr)0);
-    return result;
+    const gi_pi_constants *pi = gi_get_pi_constants();
+    return gi_interval_maybe_contains_phase_bounds(
+        x, pi->half_pi_lo, pi->half_pi_hi, pi->pi_lo, pi->pi_hi);
 }
 
 gi_interval gi_trans_pi_multiple(intmax_t numerator, intmax_t denominator)
 {
-    double lo;
-    double hi;
-    mpfr_t pi_lo;
-    mpfr_t pi_hi;
-    mpfr_t factor;
-    mpfr_t divisor;
-    mpfr_t value_lo;
-    mpfr_t value_hi;
-
     if (denominator <= 0) {
         return gi_interval_empty();
     }
+    if (numerator == 0) {
+        return gi_interval_point(0.0);
+    }
 
-    mpfr_inits2(
-        GI_MPFR_PRECISION,
-        pi_lo,
-        pi_hi,
-        factor,
-        divisor,
-        value_lo,
-        value_hi,
-        (mpfr_ptr)0);
-    gi_set_pi_bounds(pi_lo, pi_hi);
+    const gi_pi_constants *pi = gi_get_pi_constants();
+    MPFR_DECL_INIT(factor, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(divisor, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(value_lo, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(value_hi, GI_MPFR_PRECISION);
+
     mpfr_set_sj(factor, numerator, MPFR_RNDN);
     mpfr_set_sj(divisor, denominator, MPFR_RNDN);
 
     if (numerator < 0) {
-        mpfr_mul(value_lo, pi_hi, factor, MPFR_RNDD);
-        mpfr_mul(value_hi, pi_lo, factor, MPFR_RNDU);
+        mpfr_mul(value_lo, pi->pi_hi, factor, MPFR_RNDD);
+        mpfr_mul(value_hi, pi->pi_lo, factor, MPFR_RNDU);
     } else {
-        mpfr_mul(value_lo, pi_lo, factor, MPFR_RNDD);
-        mpfr_mul(value_hi, pi_hi, factor, MPFR_RNDU);
+        mpfr_mul(value_lo, pi->pi_lo, factor, MPFR_RNDD);
+        mpfr_mul(value_hi, pi->pi_hi, factor, MPFR_RNDU);
     }
     mpfr_div(value_lo, value_lo, divisor, MPFR_RNDD);
     mpfr_div(value_hi, value_hi, divisor, MPFR_RNDU);
 
-    lo = mpfr_get_d(value_lo, MPFR_RNDD);
-    hi = mpfr_get_d(value_hi, MPFR_RNDU);
-
-    mpfr_clears(pi_lo, pi_hi, factor, divisor, value_lo, value_hi, (mpfr_ptr)0);
+    const double lo = mpfr_get_d(value_lo, MPFR_RNDD);
+    const double hi = mpfr_get_d(value_hi, MPFR_RNDU);
     return gi_interval_make(lo, hi);
 }
 
@@ -305,14 +401,6 @@ gi_interval gi_trans_pow_positive_integer_base(
     uint64_t base,
     gi_interval exponent)
 {
-    double lo;
-    double hi;
-    mpfr_t base_value;
-    mpfr_t exponent_lo;
-    mpfr_t exponent_hi;
-    mpfr_t value_lo;
-    mpfr_t value_hi;
-
     if (gi_interval_is_empty(exponent)) {
         return gi_interval_empty();
     }
@@ -326,55 +414,29 @@ gi_interval gi_trans_pow_positive_integer_base(
         return gi_interval_make(0.0, INFINITY);
     }
 
-    mpfr_inits2(
-        GI_MPFR_PRECISION,
-        base_value,
-        exponent_lo,
-        exponent_hi,
-        value_lo,
-        value_hi,
-        (mpfr_ptr)0);
+    MPFR_DECL_INIT(base_value, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(exponent_val, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(result, GI_MPFR_PRECISION);
+
     /* Every admitted base is exactly representable as binary64. */
     mpfr_set_d(base_value, (double)base, MPFR_RNDN);
-    mpfr_set_d(exponent_lo, exponent.lo, MPFR_RNDN);
-    mpfr_set_d(exponent_hi, exponent.hi, MPFR_RNDN);
-    mpfr_pow(value_lo, base_value, exponent_lo, MPFR_RNDD);
-    mpfr_pow(value_hi, base_value, exponent_hi, MPFR_RNDU);
-    lo = mpfr_get_d(value_lo, MPFR_RNDD);
-    hi = mpfr_get_d(value_hi, MPFR_RNDU);
-    mpfr_clears(
-        base_value,
-        exponent_lo,
-        exponent_hi,
-        value_lo,
-        value_hi,
-        (mpfr_ptr)0);
-    return gi_interval_make(lo, hi);
-}
+    mpfr_set_d(exponent_val, exponent.lo, MPFR_RNDN);
+    const int inexact = mpfr_pow(result, base_value, exponent_val, MPFR_RNDD);
+    const double lo = mpfr_get_d(result, MPFR_RNDD);
 
-gi_interval gi_trans_cbrt(gi_interval x)
-{
-    double lo;
     double hi;
-    mpfr_t arg_lo;
-    mpfr_t arg_hi;
-    mpfr_t root_lo;
-    mpfr_t root_hi;
-
-    if (gi_interval_is_empty(x)) {
-        return gi_interval_empty();
+    if (exponent.lo == exponent.hi) {
+        if (inexact < 0 && mpfr_regular_p(result)) {
+            mpfr_nextabove(result);
+        } else if (inexact != 0) {
+            mpfr_pow(result, base_value, exponent_val, MPFR_RNDU);
+        }
+        hi = mpfr_get_d(result, MPFR_RNDU);
+    } else {
+        mpfr_set_d(exponent_val, exponent.hi, MPFR_RNDN);
+        mpfr_pow(result, base_value, exponent_val, MPFR_RNDU);
+        hi = mpfr_get_d(result, MPFR_RNDU);
     }
-
-    mpfr_inits2(GI_MPFR_PRECISION, arg_lo, arg_hi, root_lo, root_hi, (mpfr_ptr)0);
-    mpfr_set_d(arg_lo, x.lo, MPFR_RNDN);
-    mpfr_set_d(arg_hi, x.hi, MPFR_RNDN);
-    mpfr_cbrt(root_lo, arg_lo, MPFR_RNDD);
-    mpfr_cbrt(root_hi, arg_hi, MPFR_RNDU);
-
-    lo = mpfr_get_d(root_lo, MPFR_RNDD);
-    hi = mpfr_get_d(root_hi, MPFR_RNDU);
-
-    mpfr_clears(arg_lo, arg_hi, root_lo, root_hi, (mpfr_ptr)0);
     return gi_interval_make(lo, hi);
 }
 
@@ -384,155 +446,126 @@ gi_interval gi_trans_cbrt(gi_interval x)
 static gi_interval gi_trans_monotone(
     gi_interval x,
     int (*operation)(mpfr_ptr, mpfr_srcptr, mpfr_rnd_t),
-    bool decreasing)
+    bool decreasing,
+    bool normalize_zero)
 {
-    mpfr_t input;
-    mpfr_t output;
-    double lo;
-    double hi;
-    if (gi_interval_is_empty(x)) return gi_interval_empty();
-    mpfr_inits2(GI_MPFR_PRECISION, input, output, (mpfr_ptr)0);
+    if (gi_interval_is_empty(x)) {
+        return gi_interval_empty();
+    }
+    if (x.lo == x.hi && signbit(x.lo) == signbit(x.hi)) {
+        return gi_mpfr_unary_point_bounds(x.lo, operation, normalize_zero);
+    }
+
+    MPFR_DECL_INIT(input, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(output, GI_MPFR_PRECISION);
+
     mpfr_set_d(input, decreasing ? x.hi : x.lo, MPFR_RNDN);
     operation(output, input, MPFR_RNDD);
-    lo = mpfr_get_d(output, MPFR_RNDD);
+    double lo = mpfr_get_d(output, MPFR_RNDD);
+
     mpfr_set_d(input, decreasing ? x.lo : x.hi, MPFR_RNDN);
     operation(output, input, MPFR_RNDU);
-    hi = mpfr_get_d(output, MPFR_RNDU);
-    mpfr_clears(input, output, (mpfr_ptr)0);
-    return gi_interval_make(lo == 0.0 ? 0.0 : lo, hi == 0.0 ? 0.0 : hi);
+    double hi = mpfr_get_d(output, MPFR_RNDU);
+
+    if (normalize_zero) {
+        if (lo == 0.0) {
+            lo = 0.0;
+        }
+        if (hi == 0.0) {
+            hi = 0.0;
+        }
+    }
+    return gi_interval_make(lo, hi);
+}
+
+gi_interval gi_trans_cbrt(gi_interval x)
+{
+    return gi_trans_monotone(x, mpfr_cbrt, false, false);
 }
 
 gi_interval gi_trans_exp(gi_interval x)
 {
-    return gi_trans_monotone(x, mpfr_exp, false);
+    return gi_trans_monotone(x, mpfr_exp, false, true);
 }
 
 gi_interval gi_trans_ln(gi_interval x)
 {
-    if (gi_interval_is_empty(x) || x.hi <= 0.0) return gi_interval_empty();
+    if (gi_interval_is_empty(x) || x.hi <= 0.0) {
+        return gi_interval_empty();
+    }
     x.lo = fmax(x.lo, 0.0);
-    return gi_trans_monotone(x, mpfr_log, false);
+    return gi_trans_monotone(x, mpfr_log, false, true);
 }
 
 gi_interval gi_trans_log10(gi_interval x)
 {
-    if (gi_interval_is_empty(x) || x.hi <= 0.0) return gi_interval_empty();
+    if (gi_interval_is_empty(x) || x.hi <= 0.0) {
+        return gi_interval_empty();
+    }
     x.lo = fmax(x.lo, 0.0);
-    return gi_trans_monotone(x, mpfr_log10, false);
+    return gi_trans_monotone(x, mpfr_log10, false, true);
 }
 
 gi_interval gi_trans_sinh(gi_interval x)
 {
-    return gi_trans_monotone(x, mpfr_sinh, false);
+    return gi_trans_monotone(x, mpfr_sinh, false, true);
 }
 
 gi_interval gi_trans_cosh(gi_interval x)
 {
     x = gi_interval_abs(x);
-    return gi_trans_monotone(x, mpfr_cosh, false);
+    return gi_trans_monotone(x, mpfr_cosh, false, true);
 }
 
 gi_interval gi_trans_tanh(gi_interval x)
 {
-    return gi_trans_monotone(x, mpfr_tanh, false);
+    return gi_trans_monotone(x, mpfr_tanh, false, true);
 }
 
 gi_interval gi_trans_asin(gi_interval x)
 {
     x = gi_interval_intersect(x, gi_interval_make(-1.0, 1.0));
-    return gi_trans_monotone(x, mpfr_asin, false);
+    return gi_trans_monotone(x, mpfr_asin, false, true);
 }
 
 gi_interval gi_trans_acos(gi_interval x)
 {
     x = gi_interval_intersect(x, gi_interval_make(-1.0, 1.0));
-    return gi_trans_monotone(x, mpfr_acos, true);
+    return gi_trans_monotone(x, mpfr_acos, true, true);
 }
 
 gi_interval gi_trans_asinh(gi_interval x)
 {
-    return gi_trans_monotone(x, mpfr_asinh, false);
+    return gi_trans_monotone(x, mpfr_asinh, false, true);
 }
 
 gi_interval gi_trans_acosh(gi_interval x)
 {
     x = gi_interval_intersect(x, gi_interval_make(1.0, INFINITY));
-    return gi_trans_monotone(x, mpfr_acosh, false);
+    return gi_trans_monotone(x, mpfr_acosh, false, true);
 }
 
 gi_interval gi_trans_atanh(gi_interval x)
 {
-    if (gi_interval_is_empty(x) || x.hi <= -1.0 || x.lo >= 1.0) return gi_interval_empty();
+    if (gi_interval_is_empty(x) || x.hi <= -1.0 || x.lo >= 1.0) {
+        return gi_interval_empty();
+    }
     x = gi_interval_intersect(x, gi_interval_make(-1.0, 1.0));
-    return gi_trans_monotone(x, mpfr_atanh, false);
+    return gi_trans_monotone(x, mpfr_atanh, false, true);
 }
 
 gi_interval gi_trans_atan(gi_interval x)
 {
-    double lo;
-    double hi;
-    mpfr_t arg_lo;
-    mpfr_t arg_hi;
-    mpfr_t atan_lo;
-    mpfr_t atan_hi;
-
-    if (gi_interval_is_empty(x)) {
-        return gi_interval_empty();
-    }
-
-    mpfr_inits2(GI_MPFR_PRECISION, arg_lo, arg_hi, atan_lo, atan_hi, (mpfr_ptr)0);
-    mpfr_set_d(arg_lo, x.lo, MPFR_RNDN);
-    mpfr_set_d(arg_hi, x.hi, MPFR_RNDN);
-    mpfr_atan(atan_lo, arg_lo, MPFR_RNDD);
-    mpfr_atan(atan_hi, arg_hi, MPFR_RNDU);
-
-    lo = mpfr_get_d(atan_lo, MPFR_RNDD);
-    hi = mpfr_get_d(atan_hi, MPFR_RNDU);
-    if (lo == 0.0) {
-        lo = 0.0;
-    }
-    if (hi == 0.0) {
-        hi = 0.0;
-    }
-
-    mpfr_clears(arg_lo, arg_hi, atan_lo, atan_hi, (mpfr_ptr)0);
-    return gi_interval_make(lo, hi);
+    return gi_trans_monotone(x, mpfr_atan, false, true);
 }
 
 gi_interval gi_trans_log2(gi_interval x)
 {
-    double lo;
-    double hi;
-    mpfr_t arg_lo;
-    mpfr_t arg_hi;
-    mpfr_t log_lo;
-    mpfr_t log_hi;
-
     if (gi_interval_is_empty(x) || x.hi <= 0.0) {
         return gi_interval_empty();
     }
-
-    mpfr_inits2(GI_MPFR_PRECISION, arg_lo, arg_hi, log_lo, log_hi, (mpfr_ptr)0);
-    mpfr_set_d(arg_hi, x.hi, MPFR_RNDN);
-    mpfr_log2(log_hi, arg_hi, MPFR_RNDU);
-    hi = mpfr_get_d(log_hi, MPFR_RNDU);
-
-    if (x.lo <= 0.0) {
-        lo = -INFINITY;
-    } else {
-        mpfr_set_d(arg_lo, x.lo, MPFR_RNDN);
-        mpfr_log2(log_lo, arg_lo, MPFR_RNDD);
-        lo = mpfr_get_d(log_lo, MPFR_RNDD);
-    }
-    if (lo == 0.0) {
-        lo = 0.0;
-    }
-    if (hi == 0.0) {
-        hi = 0.0;
-    }
-
-    mpfr_clears(arg_lo, arg_hi, log_lo, log_hi, (mpfr_ptr)0);
-    return gi_interval_make(lo, hi);
+    x.lo = fmax(x.lo, 0.0);
+    return gi_trans_monotone(x, mpfr_log2, false, true);
 }
 
 static void gi_atan2_include_point(
@@ -540,26 +573,21 @@ static void gi_atan2_include_point(
     double x,
     mpfr_t range_lo,
     mpfr_t range_hi,
+    const gi_pi_constants *pi,
     bool *has_value)
 {
-    mpfr_t x_value;
-    mpfr_t y_value;
-    mpfr_t point_lo;
-    mpfr_t point_hi;
-
     if (x == 0.0 && y == 0.0) {
         return;
     }
 
-    mpfr_inits2(
-        GI_MPFR_PRECISION,
-        x_value,
-        y_value,
-        point_lo,
-        point_hi,
-        (mpfr_ptr)0);
+    MPFR_DECL_INIT(x_value, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(y_value, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(point_lo, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(point_hi, GI_MPFR_PRECISION);
+
     if (x < 0.0 && y == 0.0) {
-        gi_set_pi_bounds(point_lo, point_hi);
+        mpfr_set(point_lo, pi->pi_lo, MPFR_RNDD);
+        mpfr_set(point_hi, pi->pi_hi, MPFR_RNDU);
     } else {
         mpfr_set_d(x_value, x, MPFR_RNDN);
         mpfr_set_d(y_value, y, MPFR_RNDN);
@@ -581,281 +609,143 @@ static void gi_atan2_include_point(
         gi_mpfr_min_into(range_lo, point_lo);
         gi_mpfr_max_into(range_hi, point_hi);
     }
-    mpfr_clears(x_value, y_value, point_lo, point_hi, (mpfr_ptr)0);
 }
 
 gi_interval gi_trans_atan2(gi_interval y, gi_interval x)
 {
-    bool has_value = false;
-    double lo;
-    double hi;
-    mpfr_t range_lo;
-    mpfr_t range_hi;
-
     if (gi_interval_is_empty(x) || gi_interval_is_empty(y)) {
         return gi_interval_empty();
     }
-    if (x.lo == 0.0 && x.hi == 0.0
-        && y.lo == 0.0 && y.hi == 0.0) {
+    if (x.lo == 0.0 && x.hi == 0.0 && y.lo == 0.0 && y.hi == 0.0) {
         return gi_interval_empty();
     }
+
+    const gi_pi_constants *pi = gi_get_pi_constants();
     if (x.lo < 0.0 && y.lo < 0.0 && y.hi >= 0.0) {
-        gi_interval negative_pi = gi_trans_pi_multiple(-1, 1);
-        gi_interval positive_pi = gi_trans_pi_multiple(1, 1);
-        return gi_interval_make(negative_pi.lo, positive_pi.hi);
+        return gi_interval_make(pi->neg_pi_lo, pi->pos_pi_hi);
     }
 
-    mpfr_init2(range_lo, GI_MPFR_PRECISION);
-    mpfr_init2(range_hi, GI_MPFR_PRECISION);
-    gi_atan2_include_point(y.lo, x.lo, range_lo, range_hi, &has_value);
+    bool has_value = false;
+    MPFR_DECL_INIT(range_lo, GI_MPFR_PRECISION);
+    MPFR_DECL_INIT(range_hi, GI_MPFR_PRECISION);
+
+    gi_atan2_include_point(y.lo, x.lo, range_lo, range_hi, pi, &has_value);
     /* A singleton rectangle has one corner. The origin and branch-cut
      * checks above, and the helper's +pi negative-axis convention, still apply. */
     if (x.lo != x.hi || y.lo != y.hi) {
-        gi_atan2_include_point(y.hi, x.lo, range_lo, range_hi, &has_value);
-        gi_atan2_include_point(y.lo, x.hi, range_lo, range_hi, &has_value);
-        gi_atan2_include_point(y.hi, x.hi, range_lo, range_hi, &has_value);
+        gi_atan2_include_point(y.hi, x.lo, range_lo, range_hi, pi, &has_value);
+        gi_atan2_include_point(y.lo, x.hi, range_lo, range_hi, pi, &has_value);
+        gi_atan2_include_point(y.hi, x.hi, range_lo, range_hi, pi, &has_value);
         if (x.lo <= 0.0 && 0.0 <= x.hi) {
-            gi_atan2_include_point(y.lo, 0.0, range_lo, range_hi, &has_value);
-            gi_atan2_include_point(y.hi, 0.0, range_lo, range_hi, &has_value);
+            gi_atan2_include_point(y.lo, 0.0, range_lo, range_hi, pi, &has_value);
+            gi_atan2_include_point(y.hi, 0.0, range_lo, range_hi, pi, &has_value);
         }
         if (y.lo <= 0.0 && 0.0 <= y.hi) {
-            gi_atan2_include_point(0.0, x.lo, range_lo, range_hi, &has_value);
-            gi_atan2_include_point(0.0, x.hi, range_lo, range_hi, &has_value);
+            gi_atan2_include_point(0.0, x.lo, range_lo, range_hi, pi, &has_value);
+            gi_atan2_include_point(0.0, x.hi, range_lo, range_hi, pi, &has_value);
         }
     }
 
     if (!has_value) {
-        mpfr_clear(range_lo);
-        mpfr_clear(range_hi);
         return gi_interval_empty();
     }
-    lo = mpfr_get_d(range_lo, MPFR_RNDD);
-    hi = mpfr_get_d(range_hi, MPFR_RNDU);
+    double lo = mpfr_get_d(range_lo, MPFR_RNDD);
+    double hi = mpfr_get_d(range_hi, MPFR_RNDU);
     if (lo == 0.0) {
         lo = 0.0;
     }
     if (hi == 0.0) {
         hi = 0.0;
     }
-    mpfr_clear(range_lo);
-    mpfr_clear(range_hi);
+    return gi_interval_make(lo, hi);
+}
+
+static gi_interval gi_trans_sin_or_cos(gi_interval x, bool sine)
+{
+    int (*const op)(mpfr_ptr, mpfr_srcptr, mpfr_rnd_t) = sine ? mpfr_sin : mpfr_cos;
+
+    if (gi_interval_is_empty(x)) {
+        return gi_interval_empty();
+    }
+    /* Every finite singleton is imported exactly by the directed point path.
+     * For nonsingletons the outward width check may saturate safely.
+     * Reaching phase checks implies width < 2*pi: binary64 spacing bounds the
+     * endpoints even across the 2^55 binade (whose predecessor gap is 4). */
+    if (!isfinite(x.lo) || !isfinite(x.hi)) {
+        return gi_trans_full_unit_range();
+    }
+    if (x.lo == x.hi) {
+        return gi_mpfr_unary_point_bounds(x.lo, op, false);
+    }
+
+    bool contains_max;
+    bool contains_min;
+    unsigned int quadrant_mask = 0u;
+    bool full_period = false;
+
+    if (gi_fast_quadrant_scan(x, &quadrant_mask, &full_period)) {
+        if (full_period) {
+            return gi_trans_full_unit_range();
+        }
+        if (sine) {
+            contains_max = (quadrant_mask & GI_QUADRANT_SIN_MAX) != 0u;
+            contains_min = (quadrant_mask & GI_QUADRANT_SIN_MIN) != 0u;
+        } else {
+            contains_max = (quadrant_mask & GI_QUADRANT_COS_MAX) != 0u;
+            contains_min = (quadrant_mask & GI_QUADRANT_COS_MIN) != 0u;
+        }
+    } else {
+        const gi_pi_constants *pi = gi_get_pi_constants();
+        MPFR_DECL_INIT(arg_lo, GI_MPFR_PRECISION);
+        MPFR_DECL_INIT(arg_hi, GI_MPFR_PRECISION);
+        MPFR_DECL_INIT(width, GI_MPFR_PRECISION);
+
+        mpfr_set_d(arg_lo, x.lo, MPFR_RNDN);
+        mpfr_set_d(arg_hi, x.hi, MPFR_RNDN);
+        mpfr_sub(width, arg_hi, arg_lo, MPFR_RNDU);
+        if (mpfr_cmp(width, pi->two_pi_lo) >= 0) {
+            return gi_trans_full_unit_range();
+        }
+        if (sine) {
+            contains_max = gi_interval_maybe_contains_sine_phase(x, 1, pi);
+            contains_min = gi_interval_maybe_contains_sine_phase(x, -1, pi);
+        } else {
+            contains_max = gi_interval_maybe_contains_cosine_phase(x, 1, pi);
+            contains_min = gi_interval_maybe_contains_cosine_phase(x, -1, pi);
+        }
+    }
+
+    if (contains_min && contains_max) {
+        return gi_trans_full_unit_range();
+    }
+
+    const gi_interval end_lo = gi_mpfr_unary_point_bounds(x.lo, op, false);
+    const gi_interval end_hi = gi_mpfr_unary_point_bounds(x.hi, op, false);
+
+    const double lo = contains_min ? -1.0 : gi_double_min_signed(end_lo.lo, end_hi.lo);
+    const double hi = contains_max ? 1.0 : gi_double_max_signed(end_lo.hi, end_hi.hi);
     return gi_interval_make(lo, hi);
 }
 
 gi_interval gi_trans_sin(gi_interval x)
 {
-    bool contains_max;
-    bool contains_min;
-    double lo;
-    double hi;
-    mpfr_t arg_lo;
-    mpfr_t arg_hi;
-    mpfr_t sin_lo_down;
-    mpfr_t sin_hi_down;
-    mpfr_t sin_lo_up;
-    mpfr_t sin_hi_up;
-    mpfr_t width;
-    mpfr_t period_lo;
-    mpfr_t period_hi;
-
-    if (gi_interval_is_empty(x)) {
-        return gi_interval_empty();
-    }
-    /* Every finite singleton is imported exactly by the directed point path.
-     * For nonsingletons the existing outward width check may saturate safely.
-     * Reaching phase checks implies width < 2*pi: binary64 spacing bounds the
-     * endpoints even across the 2^55 binade (whose predecessor gap is 4).
-     * No magnitude cutoff is needed here; tangent retains its own policy. */
-    if (!isfinite(x.lo) || !isfinite(x.hi)) {
-        return gi_trans_full_unit_range();
-    }
-    if (x.lo == x.hi) {
-        return gi_trans_point_sin_or_cos(x.lo, true);
-    }
-
-    mpfr_inits2(
-        GI_MPFR_PRECISION,
-        arg_lo,
-        arg_hi,
-        sin_lo_down,
-        sin_hi_down,
-        sin_lo_up,
-        sin_hi_up,
-        width,
-        period_lo,
-        period_hi,
-        (mpfr_ptr)0);
-
-    mpfr_set_d(arg_lo, x.lo, MPFR_RNDN);
-    mpfr_set_d(arg_hi, x.hi, MPFR_RNDN);
-    gi_set_two_pi_bounds(period_lo, period_hi);
-    mpfr_sub(width, arg_hi, arg_lo, MPFR_RNDU);
-
-    if (mpfr_cmp(width, period_lo) >= 0) {
-        mpfr_clears(
-            arg_lo,
-            arg_hi,
-            sin_lo_down,
-            sin_hi_down,
-            sin_lo_up,
-            sin_hi_up,
-            width,
-            period_lo,
-            period_hi,
-            (mpfr_ptr)0);
-        return gi_trans_full_unit_range();
-    }
-
-    mpfr_sin(sin_lo_down, arg_lo, MPFR_RNDD);
-    mpfr_sin(sin_hi_down, arg_hi, MPFR_RNDD);
-    mpfr_sin(sin_lo_up, arg_lo, MPFR_RNDU);
-    mpfr_sin(sin_hi_up, arg_hi, MPFR_RNDU);
-
-    gi_mpfr_min_into(sin_lo_down, sin_hi_down);
-    gi_mpfr_max_into(sin_lo_up, sin_hi_up);
-
-    contains_max = gi_interval_maybe_contains_sine_phase(x, 1);
-    contains_min = gi_interval_maybe_contains_sine_phase(x, -1);
-
-    lo = contains_min ? -1.0 : mpfr_get_d(sin_lo_down, MPFR_RNDD);
-    hi = contains_max ? 1.0 : mpfr_get_d(sin_lo_up, MPFR_RNDU);
-
-    mpfr_clears(
-        arg_lo,
-        arg_hi,
-        sin_lo_down,
-        sin_hi_down,
-        sin_lo_up,
-        sin_hi_up,
-        width,
-        period_lo,
-        period_hi,
-        (mpfr_ptr)0);
-
-    return gi_interval_make(lo, hi);
+    return gi_trans_sin_or_cos(x, true);
 }
 
 gi_interval gi_trans_cos(gi_interval x)
 {
-    bool contains_max;
-    bool contains_min;
-    double lo;
-    double hi;
-    mpfr_t arg_lo;
-    mpfr_t arg_hi;
-    mpfr_t cos_lo_down;
-    mpfr_t cos_hi_down;
-    mpfr_t cos_lo_up;
-    mpfr_t cos_hi_up;
-    mpfr_t width;
-    mpfr_t period_lo;
-    mpfr_t period_hi;
-
-    if (gi_interval_is_empty(x)) {
-        return gi_interval_empty();
-    }
-    /* Every finite singleton is imported exactly by the directed point path.
-     * For nonsingletons the existing outward width check may saturate safely.
-     * Reaching phase checks implies width < 2*pi: binary64 spacing bounds the
-     * endpoints even across the 2^55 binade (whose predecessor gap is 4).
-     * No magnitude cutoff is needed here; tangent retains its own policy. */
-    if (!isfinite(x.lo) || !isfinite(x.hi)) {
-        return gi_trans_full_unit_range();
-    }
-    if (x.lo == x.hi) {
-        return gi_trans_point_sin_or_cos(x.lo, false);
-    }
-
-    mpfr_inits2(
-        GI_MPFR_PRECISION,
-        arg_lo,
-        arg_hi,
-        cos_lo_down,
-        cos_hi_down,
-        cos_lo_up,
-        cos_hi_up,
-        width,
-        period_lo,
-        period_hi,
-        (mpfr_ptr)0);
-
-    mpfr_set_d(arg_lo, x.lo, MPFR_RNDN);
-    mpfr_set_d(arg_hi, x.hi, MPFR_RNDN);
-    gi_set_two_pi_bounds(period_lo, period_hi);
-    mpfr_sub(width, arg_hi, arg_lo, MPFR_RNDU);
-
-    if (mpfr_cmp(width, period_lo) >= 0) {
-        mpfr_clears(
-            arg_lo,
-            arg_hi,
-            cos_lo_down,
-            cos_hi_down,
-            cos_lo_up,
-            cos_hi_up,
-            width,
-            period_lo,
-            period_hi,
-            (mpfr_ptr)0);
-        return gi_trans_full_unit_range();
-    }
-
-    mpfr_cos(cos_lo_down, arg_lo, MPFR_RNDD);
-    mpfr_cos(cos_hi_down, arg_hi, MPFR_RNDD);
-    mpfr_cos(cos_lo_up, arg_lo, MPFR_RNDU);
-    mpfr_cos(cos_hi_up, arg_hi, MPFR_RNDU);
-
-    gi_mpfr_min_into(cos_lo_down, cos_hi_down);
-    gi_mpfr_max_into(cos_lo_up, cos_hi_up);
-
-    contains_max = gi_interval_maybe_contains_cosine_phase(x, 1);
-    contains_min = gi_interval_maybe_contains_cosine_phase(x, -1);
-
-    lo = contains_min ? -1.0 : mpfr_get_d(cos_lo_down, MPFR_RNDD);
-    hi = contains_max ? 1.0 : mpfr_get_d(cos_lo_up, MPFR_RNDU);
-
-    mpfr_clears(
-        arg_lo,
-        arg_hi,
-        cos_lo_down,
-        cos_hi_down,
-        cos_lo_up,
-        cos_hi_up,
-        width,
-        period_lo,
-        period_hi,
-        (mpfr_ptr)0);
-
-    return gi_interval_make(lo, hi);
+    return gi_trans_sin_or_cos(x, false);
 }
 
 gi_interval gi_trans_tan(gi_interval x)
 {
-    double lo;
-    double hi;
-    mpfr_t arg_lo;
-    mpfr_t arg_hi;
-    mpfr_t tan_lo;
-    mpfr_t tan_hi;
-
     if (gi_interval_is_empty(x)) {
         return gi_interval_empty();
     }
     if (gi_trans_requires_fallback_range(x) || gi_interval_maybe_contains_tangent_pole(x)) {
         return gi_interval_whole();
     }
-
-    mpfr_inits2(GI_MPFR_PRECISION, arg_lo, arg_hi, tan_lo, tan_hi, (mpfr_ptr)0);
-
-    mpfr_set_d(arg_lo, x.lo, MPFR_RNDN);
-    mpfr_set_d(arg_hi, x.hi, MPFR_RNDN);
-    mpfr_tan(tan_lo, arg_lo, MPFR_RNDD);
-    mpfr_tan(tan_hi, arg_hi, MPFR_RNDU);
-
-    lo = mpfr_get_d(tan_lo, MPFR_RNDD);
-    hi = mpfr_get_d(tan_hi, MPFR_RNDU);
-
-    mpfr_clears(arg_lo, arg_hi, tan_lo, tan_hi, (mpfr_ptr)0);
-    return gi_interval_make(lo, hi);
+    return gi_trans_monotone(x, mpfr_tan, false, false);
 }
 
 gi_bool_interval gi_trans_tan_defined(gi_interval x)
