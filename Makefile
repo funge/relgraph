@@ -23,7 +23,7 @@ CPPFLAGS += -I$(GMP_PREFIX)/include
 LDFLAGS += -L$(GMP_PREFIX)/lib
 endif
 
-LDLIBS += -lmpfr -lgmp -lm
+LDLIBS += -lmpfr -lgmp -lm -lpthread
 
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)

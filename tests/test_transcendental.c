@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+#define _POSIX_C_SOURCE 200809L
+
 #include "graphing/transcendental.h"
 
 #include <assert.h>
@@ -9,6 +11,8 @@
 #include <fenv.h>
 #include <math.h>
 #include <mpfr.h>
+#include <pthread.h>
+#include <stdint.h>
 
 enum {
     TEST_MPFR_PRECISION = 256
@@ -574,6 +578,115 @@ static void check_trig_independent(gi_interval input)
     mpfr_clears(argument, value, (mpfr_ptr)0);
 }
 
+static void check_tan_independent(gi_interval input)
+{
+    const gi_interval actual = gi_trans_tan(input);
+    const gi_bool_interval defined = gi_trans_tan_defined(input);
+
+    if (gi_interval_is_empty(input)) {
+        assert(gi_interval_is_empty(actual));
+        assert(!defined.lo && !defined.hi);
+        return;
+    }
+
+    assert(!gi_interval_is_empty(actual));
+    if (!isfinite(input.lo) || !isfinite(input.hi)
+        || fabs(input.lo) > 0x1p40 || fabs(input.hi) > 0x1p40) {
+        assert(!defined.lo && defined.hi);
+        assert(actual.lo == -INFINITY && actual.hi == INFINITY);
+        return;
+    }
+
+    /* Independently detect poles of tan(x) = sin(x)/cos(x) on [input.lo, input.hi]
+     * without sharing the kernel's 2/pi pre-filter or (x - pi/2)/pi quotient:
+     * zeros of cos(x) are simple and spaced by pi, and no finite binary64 float
+     * is a zero of cos(x), so at 1024-bit precision a pole lies in [a, b] iff
+     * b - a > pi or (b - a < pi and cos(a), cos(b) have opposite strict signs). */
+    mpfr_t arg_lo, arg_hi, width_lo, width_hi, pi_lo, pi_hi;
+    mpfr_t cos_a_lo, cos_a_hi, cos_b_lo, cos_b_hi, sample, value;
+    mpfr_inits2(
+        1024,
+        arg_lo,
+        arg_hi,
+        width_lo,
+        width_hi,
+        pi_lo,
+        pi_hi,
+        cos_a_lo,
+        cos_a_hi,
+        cos_b_lo,
+        cos_b_hi,
+        sample,
+        value,
+        (mpfr_ptr)0);
+
+    mpfr_set_d(arg_lo, input.lo, MPFR_RNDN);
+    mpfr_set_d(arg_hi, input.hi, MPFR_RNDN);
+    mpfr_sub(width_lo, arg_hi, arg_lo, MPFR_RNDD);
+    mpfr_sub(width_hi, arg_hi, arg_lo, MPFR_RNDU);
+    mpfr_const_pi(pi_lo, MPFR_RNDD);
+    mpfr_const_pi(pi_hi, MPFR_RNDU);
+
+    bool has_pole;
+    if (mpfr_cmp(width_lo, pi_hi) > 0) {
+        has_pole = true;
+    } else {
+        assert(mpfr_cmp(width_hi, pi_lo) < 0);
+        mpfr_cos(cos_a_lo, arg_lo, MPFR_RNDD);
+        mpfr_cos(cos_a_hi, arg_lo, MPFR_RNDU);
+        mpfr_cos(cos_b_lo, arg_hi, MPFR_RNDD);
+        mpfr_cos(cos_b_hi, arg_hi, MPFR_RNDU);
+        const int sign_a = mpfr_sgn(cos_a_lo);
+        const int sign_b = mpfr_sgn(cos_b_lo);
+        assert(sign_a != 0 && sign_a == mpfr_sgn(cos_a_hi));
+        assert(sign_b != 0 && sign_b == mpfr_sgn(cos_b_hi));
+        has_pole = (sign_a != sign_b);
+    }
+
+    if (has_pole) {
+        assert(!defined.lo && defined.hi);
+        assert(actual.lo == -INFINITY && actual.hi == INFINITY);
+    } else {
+        assert(defined.lo && defined.hi);
+        assert(isfinite(actual.lo) && isfinite(actual.hi));
+        if (input.lo == input.hi) {
+            assert(nextafter(nextafter(actual.lo, INFINITY), INFINITY) >= actual.hi);
+        }
+        const double samples[] = {
+            input.lo,
+            input.lo / 2.0 + input.hi / 2.0,
+            input.hi,
+        };
+        const mpfr_rnd_t directions[] = {MPFR_RNDD, MPFR_RNDU};
+        for (size_t j = 0; j < 3; ++j) {
+            if (samples[j] < input.lo || samples[j] > input.hi) {
+                continue;
+            }
+            mpfr_set_d(sample, samples[j], MPFR_RNDN);
+            for (size_t k = 0; k < 2; ++k) {
+                mpfr_tan(value, sample, directions[k]);
+                assert(mpfr_cmp_d(value, actual.lo) >= 0);
+                assert(mpfr_cmp_d(value, actual.hi) <= 0);
+            }
+        }
+    }
+
+    mpfr_clears(
+        arg_lo,
+        arg_hi,
+        width_lo,
+        width_hi,
+        pi_lo,
+        pi_hi,
+        cos_a_lo,
+        cos_a_hi,
+        cos_b_lo,
+        cos_b_hi,
+        sample,
+        value,
+        (mpfr_ptr)0);
+}
+
 static void test_independent_periodic_oracles_and_numeric_context(void)
 {
     const int modes[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
@@ -700,23 +813,210 @@ static void test_quadrant_prefilter_and_signed_zero_boundaries(void)
 
         for (size_t i = 0; i < sizeof boundary_boxes / sizeof boundary_boxes[0]; ++i) {
             check_trig_independent(boundary_boxes[i]);
-            const gi_interval t = gi_trans_tan(boundary_boxes[i]);
-            const gi_bool_interval td = gi_trans_tan_defined(boundary_boxes[i]);
-            assert(!gi_interval_is_empty(t));
-            if (td.lo && td.hi) {
-                assert(isfinite(t.lo) && isfinite(t.hi));
-            } else {
-                assert(t.lo == -INFINITY && t.hi == INFINITY);
-            }
+            check_tan_independent(boundary_boxes[i]);
         }
     }
     assert(fesetround(saved_round) == 0);
+}
+
+struct tan_thread_sync {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    size_t ready;
+    size_t total;
+};
+
+struct tan_thread_arg {
+    size_t thread_id;
+    size_t checks_run;
+    struct tan_thread_sync *sync;
+};
+
+static uint64_t splitmix64_next(uint64_t *state)
+{
+    uint64_t z = (*state += UINT64_C(0x9e3779b97f4a7c15));
+    z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return z ^ (z >> 31);
+}
+
+static double random_unit_signed(uint64_t *state)
+{
+    const double u = (double)(splitmix64_next(state) >> 11) * 0x1p-53;
+    return 2.0 * u - 1.0;
+}
+
+static void check_tan_pole_neighborhood(
+    intmax_t pole_index,
+    const mpfr_t half_pi_lo,
+    const mpfr_t half_pi_hi,
+    mpfr_t odd_factor,
+    mpfr_t pole_lo,
+    mpfr_t pole_hi,
+    size_t *checks_run)
+{
+    const intmax_t odd = 2 * pole_index + 1;
+    mpfr_set_sj(odd_factor, odd, MPFR_RNDN);
+    if (odd < 0) {
+        mpfr_mul(pole_lo, half_pi_hi, odd_factor, MPFR_RNDD);
+        mpfr_mul(pole_hi, half_pi_lo, odd_factor, MPFR_RNDU);
+    } else {
+        mpfr_mul(pole_lo, half_pi_lo, odd_factor, MPFR_RNDD);
+        mpfr_mul(pole_hi, half_pi_hi, odd_factor, MPFR_RNDU);
+    }
+    const double p_lo = mpfr_get_d(pole_lo, MPFR_RNDD);
+    const double p_hi = mpfr_get_d(pole_hi, MPFR_RNDU);
+    const double prev_lo = nextafter(p_lo, -INFINITY);
+    const double next_hi = nextafter(p_hi, INFINITY);
+    assert(prev_lo < p_lo && p_lo < p_hi && p_hi < next_hi);
+
+    const gi_interval neighborhood[] = {
+        gi_interval_point(p_lo),
+        gi_interval_point(p_hi),
+        gi_interval_make(prev_lo, p_lo),
+        gi_interval_make(p_lo, p_hi),
+        gi_interval_make(p_hi, next_hi),
+        gi_interval_make(prev_lo, next_hi),
+    };
+    for (size_t i = 0; i < sizeof neighborhood / sizeof neighborhood[0]; ++i) {
+        check_tan_independent(neighborhood[i]);
+        *checks_run += 1;
+    }
+}
+
+static void *tan_oracle_thread_main(void *raw_arg)
+{
+    struct tan_thread_arg *const arg = (struct tan_thread_arg *)raw_arg;
+    const int modes[4] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    const int target_round = modes[arg->thread_id % 4];
+    const int saved_round = fegetround();
+    assert(fesetround(target_round) == 0);
+
+    /* Release all fresh threads together so thread-local pi constants initialize
+     * and evaluate concurrently across threads and rounding modes. */
+    assert(pthread_mutex_lock(&arg->sync->mutex) == 0);
+    arg->sync->ready += 1;
+    if (arg->sync->ready == arg->sync->total) {
+        assert(pthread_cond_broadcast(&arg->sync->cond) == 0);
+    } else {
+        while (arg->sync->ready < arg->sync->total) {
+            assert(pthread_cond_wait(&arg->sync->cond, &arg->sync->mutex) == 0);
+        }
+    }
+    assert(pthread_mutex_unlock(&arg->sync->mutex) == 0);
+
+    size_t checks = 0;
+    const gi_interval fixed_cases[] = {
+        gi_interval_empty(),
+        gi_interval_make(-0.0, 0.0),
+        gi_interval_point(-0.0),
+        gi_interval_point(0.0),
+        gi_interval_make(nextafter(0x1p20, -INFINITY), nextafter(0x1p20, INFINITY)),
+        gi_interval_make(-nextafter(0x1p20, INFINITY), -nextafter(0x1p20, -INFINITY)),
+        gi_interval_make(nextafter(0x1p40, -INFINITY), 0x1p40),
+        gi_interval_make(0x1p40, nextafter(0x1p40, INFINITY)),
+        gi_interval_make(-nextafter(0x1p40, INFINITY), -0x1p40),
+        gi_interval_make(-INFINITY, 0.0),
+        gi_interval_make(0.0, INFINITY),
+        gi_interval_make(-INFINITY, INFINITY),
+    };
+    for (size_t i = 0; i < sizeof fixed_cases / sizeof fixed_cases[0]; ++i) {
+        check_tan_independent(fixed_cases[i]);
+        checks += 1;
+    }
+
+    mpfr_t half_pi_lo, half_pi_hi, odd_factor, pole_lo, pole_hi;
+    mpfr_inits2(1024, half_pi_lo, half_pi_hi, odd_factor, pole_lo, pole_hi, (mpfr_ptr)0);
+    mpfr_const_pi(half_pi_lo, MPFR_RNDD);
+    mpfr_div_ui(half_pi_lo, half_pi_lo, 2, MPFR_RNDD);
+    mpfr_const_pi(half_pi_hi, MPFR_RNDU);
+    mpfr_div_ui(half_pi_hi, half_pi_hi, 2, MPFR_RNDU);
+
+    const intmax_t tid = (intmax_t)arg->thread_id;
+    const intmax_t pole_indices[] = {
+        -16 + tid * 4,
+        -16 + tid * 4 + 1,
+        -16 + tid * 4 + 2,
+        -16 + tid * 4 + 3,
+        INT64_C(333770) + tid,
+        -(INT64_C(333770) + tid) - 1,
+        INT64_C(349997489051) + tid,
+        -(INT64_C(349997489051) + tid) - 1,
+    };
+    for (size_t i = 0; i < sizeof pole_indices / sizeof pole_indices[0]; ++i) {
+        check_tan_pole_neighborhood(
+            pole_indices[i],
+            half_pi_lo,
+            half_pi_hi,
+            odd_factor,
+            pole_lo,
+            pole_hi,
+            &checks);
+    }
+    mpfr_clears(half_pi_lo, half_pi_hi, odd_factor, pole_lo, pole_hi, (mpfr_ptr)0);
+
+    uint64_t rng = UINT64_C(0x6a09e667f3bcc908) ^ ((uint64_t)arg->thread_id * UINT64_C(0x9e3779b97f4a7c15));
+    const double center_scales[4] = {4.0, 1024.0, 0x1p20, 0x1p40};
+    const double width_scales[4] = {0.0, 1e-6, 0.25, 3.5};
+    for (size_t step = 0; step < 340; ++step) {
+        const double center = random_unit_signed(&rng) * center_scales[step & 3u];
+        const double width_unit = (double)(splitmix64_next(&rng) >> 11) * 0x1p-53;
+        const double half_width = width_unit * width_scales[(step >> 2) & 3u];
+        double lo = center - half_width;
+        double hi = center + half_width;
+        if (lo > hi) {
+            const double tmp = lo;
+            lo = hi;
+            hi = tmp;
+        }
+        check_tan_independent(gi_interval_make(lo, hi));
+        assert(fegetround() == target_round);
+        checks += 1;
+    }
+
+    arg->checks_run = checks;
+    assert(fesetround(saved_round) == 0);
+    mpfr_free_cache2(MPFR_FREE_LOCAL_CACHE);
+    mpfr_free_pool();
+    return NULL;
+}
+
+static void test_multithreaded_independent_tangent_oracles(void)
+{
+    enum {
+        TAN_THREAD_COUNT = 8,
+        EXPECTED_CHECKS_PER_THREAD = 400
+    };
+    assert(mpfr_buildopt_tls_p() != 0);
+
+    struct tan_thread_sync sync;
+    assert(pthread_mutex_init(&sync.mutex, NULL) == 0);
+    assert(pthread_cond_init(&sync.cond, NULL) == 0);
+    sync.ready = 0;
+    sync.total = TAN_THREAD_COUNT;
+
+    pthread_t threads[TAN_THREAD_COUNT];
+    struct tan_thread_arg args[TAN_THREAD_COUNT];
+    for (size_t i = 0; i < TAN_THREAD_COUNT; ++i) {
+        args[i].thread_id = i;
+        args[i].checks_run = 0;
+        args[i].sync = &sync;
+        assert(pthread_create(&threads[i], NULL, tan_oracle_thread_main, &args[i]) == 0);
+    }
+    for (size_t i = 0; i < TAN_THREAD_COUNT; ++i) {
+        assert(pthread_join(threads[i], NULL) == 0);
+        assert(args[i].checks_run == EXPECTED_CHECKS_PER_THREAD);
+    }
+
+    assert(pthread_cond_destroy(&sync.cond) == 0);
+    assert(pthread_mutex_destroy(&sync.mutex) == 0);
 }
 
 int main(void)
 {
     test_independent_periodic_oracles_and_numeric_context();
     test_quadrant_prefilter_and_signed_zero_boundaries();
+    test_multithreaded_independent_tangent_oracles();
     test_elementary_unary_directed_bounds();
     test_point_sin_cos_match_directed_mpfr();
     test_sin_point_zero();
