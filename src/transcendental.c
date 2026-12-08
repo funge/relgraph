@@ -5,6 +5,12 @@
 #define MPFR_USE_EXTENSION 1
 
 #include "graphing/transcendental.h"
+#include "core_math_trig.h"
+
+#if GI_USE_CORE_MATH_TRIG
+#include <fenv.h>
+#pragma STDC FENV_ACCESS ON
+#endif
 
 #include <math.h>
 #include <mpfr.h>
@@ -660,6 +666,42 @@ gi_interval gi_trans_atan2(gi_interval y, gi_interval x)
     return gi_interval_make(lo, hi);
 }
 
+#if GI_USE_CORE_MATH_TRIG
+/* Only substitute finite ordinary endpoint calls. The interval proof and
+ * extrema/pole checks belong to the caller, not the point implementation. */
+static bool gi_core_math_trig_endpoints(
+    gi_interval x, bool sine, gi_interval *left, gi_interval *right)
+{
+    if (fabs(x.lo) < 0x1p-100 || fabs(x.hi) < 0x1p-100 ||
+        fabs(x.lo) > 0x1p20 || fabs(x.hi) > 0x1p20) {
+        return false;
+    }
+    fenv_t saved;
+    if (feholdexcept(&saved) != 0) {
+        return false;
+    }
+    double (*const point)(double) = sine ? gi_cr_sin : gi_cr_cos;
+    double al, bl, ah, bh;
+    const bool single = x.lo == x.hi;
+    bool success = false;
+    if (fesetround(FE_DOWNWARD) == 0) {
+        al = point(x.lo);
+        bl = single ? al : point(x.hi);
+        if (fesetround(FE_UPWARD) == 0) {
+            ah = point(x.lo);
+            bh = single ? ah : point(x.hi);
+            success = true;
+        }
+    }
+    if (fesetenv(&saved) != 0 || !success) {
+        return false;
+    }
+    *left = gi_interval_make(al, ah);
+    *right = gi_interval_make(bl, bh);
+    return true;
+}
+#endif
+
 static gi_interval gi_trans_sin_or_cos(gi_interval x, bool sine)
 {
     int (*const op)(mpfr_ptr, mpfr_srcptr, mpfr_rnd_t) = sine ? mpfr_sin : mpfr_cos;
@@ -675,6 +717,12 @@ static gi_interval gi_trans_sin_or_cos(gi_interval x, bool sine)
         return gi_trans_full_unit_range();
     }
     if (x.lo == x.hi) {
+#if GI_USE_CORE_MATH_TRIG
+        gi_interval left, right;
+        if (gi_core_math_trig_endpoints(x, sine, &left, &right)) {
+            return left;
+        }
+#endif
         return gi_mpfr_unary_point_bounds(x.lo, op, false);
     }
 
@@ -719,8 +767,14 @@ static gi_interval gi_trans_sin_or_cos(gi_interval x, bool sine)
         return gi_trans_full_unit_range();
     }
 
-    const gi_interval end_lo = gi_mpfr_unary_point_bounds(x.lo, op, false);
-    const gi_interval end_hi = gi_mpfr_unary_point_bounds(x.hi, op, false);
+    gi_interval end_lo, end_hi;
+#if GI_USE_CORE_MATH_TRIG
+    if (!gi_core_math_trig_endpoints(x, sine, &end_lo, &end_hi))
+#endif
+    {
+        end_lo = gi_mpfr_unary_point_bounds(x.lo, op, false);
+        end_hi = gi_mpfr_unary_point_bounds(x.hi, op, false);
+    }
 
     const double lo = contains_min ? -1.0 : gi_double_min_signed(end_lo.lo, end_hi.lo);
     const double hi = contains_max ? 1.0 : gi_double_max_signed(end_lo.hi, end_hi.hi);

@@ -25,9 +25,15 @@ context before numerical use. They do not prove every operation correct.
 | Owner | Responsibility |
 | --- | --- |
 | `interval.c` | Basic arithmetic uses directed binary64 operations with saved/restored rounding state. Factorial and bounded nonnegative integer powers use MPFR 256-bit intermediates and outward conversion. |
-| `transcendental.c` | Provided transcendental/phase kernels use explicitly requested MPFR 256-bit values and directed conversion to binary64 bounds. |
+| `transcendental.c` | Phase checks and most point kernels use directed MPFR at 256 bits. On Apple Silicon macOS, ordinary sine/cosine endpoints use CORE-MATH under directed binary64 rounding. |
 | `remainder.c` | Exact finite-binary64 point reduction uses 2304-bit MPFR values to preserve full quotients and operands. Positive remainder demotes outward; truncating remainder preserves its exact representable result and dividend zero sign. |
 | `common_factor.c` | GMP rational/integer operations form exact common factors of finite binary64 points and bounded fixed-unit upper refinements; MPFR 53-bit values perform final directed rational conversion. |
+
+The CORE-MATH path is limited to finite argument magnitudes in
+`[2^-100, 2^20]` and restores the caller's hardware rounding mode and flags.
+If either endpoint is outside that band, the interval uses the existing MPFR
+endpoint path. The existing phase checks still decide when to include interior
+extrema. Tangent, other functions, and other target platforms are unchanged.
 
 Requested object precision is not an internal memory, time or working-precision
 ceiling. These operations do not make an entire caller expression arbitrary

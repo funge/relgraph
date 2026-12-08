@@ -58,7 +58,7 @@ override CFLAGS += -std=c11 -fno-fast-math -frounding-math -ffp-contract=off -fP
 
 BUILD_DIR ?= build
 .DEFAULT_GOAL := all
-OBJECTS := $(BUILD_DIR)/interval.o $(BUILD_DIR)/common_factor.o $(BUILD_DIR)/remainder.o $(BUILD_DIR)/transcendental.o
+OBJECTS := $(BUILD_DIR)/interval.o $(BUILD_DIR)/common_factor.o $(BUILD_DIR)/remainder.o $(BUILD_DIR)/transcendental.o $(BUILD_DIR)/core_math_sin.o $(BUILD_DIR)/core_math_cos.o
 LIB := $(BUILD_DIR)/libgraphing.a
 SHARED_LIB := $(BUILD_DIR)/libgraphing.$(SHARED_EXT)
 EXACT_INPUTS_TEST := $(BUILD_DIR)/test_exact_inputs
@@ -137,7 +137,10 @@ $(BUILD_DIR)/common_factor.o: $(COMMON_FACTOR_SOURCE) $(KERNEL_ROOT)/include/gra
 $(BUILD_DIR)/remainder.o: $(REMAINDER_SOURCE) $(KERNEL_ROOT)/include/graphing/remainder.h $(KERNEL_ROOT)/include/graphing/interval.h | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(DEPFLAGS) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/transcendental.o: $(TRANSCENDENTAL_SOURCE) $(KERNEL_ROOT)/include/graphing/transcendental.h $(KERNEL_ROOT)/include/graphing/interval.h | $(BUILD_DIR)
+$(BUILD_DIR)/transcendental.o: $(TRANSCENDENTAL_SOURCE) $(KERNEL_ROOT)/src/core_math_trig.h $(KERNEL_ROOT)/include/graphing/transcendental.h $(KERNEL_ROOT)/include/graphing/interval.h | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(DEPFLAGS) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/core_math_sin.o $(BUILD_DIR)/core_math_cos.o: $(BUILD_DIR)/core_math_%.o: $(KERNEL_ROOT)/src/core_math_%.c $(KERNEL_ROOT)/src/core_math_trig.h $(KERNEL_ROOT)/src/third_party/core-math/%.c | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(DEPFLAGS) $(CFLAGS) -c $< -o $@
 
 $(LIB): $(LIB_OBJECTS)

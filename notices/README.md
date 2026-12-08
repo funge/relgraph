@@ -24,3 +24,12 @@ such binaries, resolve the applicable corresponding-source, relinking and other
 distribution materials for the chosen model. These notice files alone are not a
 claim that those obligations have been fulfilled. Research references are linked,
 not relicensed or reproduced as source assets.
+
+## CORE-MATH
+
+The unmodified binary64 sine and cosine sources under `src/third_party/core-math/`
+are from CORE-MATH revision `2a0cf1c8ae22c36ac3e6877ecad88447d8b18b1d`
+([upstream source](https://gitlab.inria.fr/core-math/core-math/-/tree/2a0cf1c8ae22c36ac3e6877ecad88447d8b18b1d/src/binary64)).
+Each source file retains its original copyright and MIT license text. Carry
+those notices in distributions that include the compiled routines. Other
+CORE-MATH routines and its build system are not included.

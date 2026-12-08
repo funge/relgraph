@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "graphing/transcendental.h"
+#include "../src/core_math_trig.h"
 
 #include <assert.h>
 #include <float.h>
@@ -1012,6 +1013,52 @@ static void test_multithreaded_independent_tangent_oracles(void)
     assert(pthread_mutex_destroy(&sync.mutex) == 0);
 }
 
+static void test_trig_endpoint_context_and_dispatch_boundaries(void)
+{
+    const int modes[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    const double points[] = {
+        0x1.fffffffffffffp-101, 0x1p-100, 0x1.0000000000001p-100,
+        0x1.fffffffffffffp+19, 0x1p20, 0x1.0000000000001p20,
+        /* Both sides of one rounded representation of pi/2. */
+        0x1.921fb54442d17p+0, 0x1.921fb54442d18p+0, 0x1.921fb54442d19p+0,
+        0.0, -0.0, DBL_TRUE_MIN,
+    };
+    gi_interval (*const range[])(gi_interval) = {gi_trans_sin, gi_trans_cos};
+    int (*const eval[])(mpfr_ptr, mpfr_srcptr, mpfr_rnd_t) = {mpfr_sin, mpfr_cos};
+    mpfr_t x, result;
+    mpfr_inits2(1024, x, result, (mpfr_ptr)0);
+    fenv_t saved;
+    assert(feholdexcept(&saved) == 0);
+    for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
+        assert(fesetround(modes[m]) == 0);
+        for (size_t i = 0; i < sizeof(points) / sizeof(points[0]); i++) {
+            for (int sign = -1; sign <= 1; sign += 2) {
+                const double value = copysign(points[i], (double)sign);
+                mpfr_set_d(x, value, MPFR_RNDN);
+                for (size_t op = 0; op < 2; op++) {
+                    assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+                    assert(feraiseexcept(FE_DIVBYZERO) == 0);
+                    const int before = fetestexcept(FE_ALL_EXCEPT);
+                    const gi_interval got = range[op](gi_interval_point(value));
+                    assert(fegetround() == modes[m]);
+                    const int after = fetestexcept(FE_ALL_EXCEPT);
+                    assert((after & before) == before);
+                    if (GI_USE_CORE_MATH_TRIG &&
+                        fabs(value) >= 0x1p-100 && fabs(value) <= 0x1p20) {
+                        assert(after == before);
+                    }
+                    eval[op](result, x, MPFR_RNDD);
+                    assert_same_double(got.lo, mpfr_get_d(result, MPFR_RNDD));
+                    eval[op](result, x, MPFR_RNDU);
+                    assert_same_double(got.hi, mpfr_get_d(result, MPFR_RNDU));
+                }
+            }
+        }
+    }
+    assert(fesetenv(&saved) == 0);
+    mpfr_clears(x, result, (mpfr_ptr)0);
+}
+
 int main(void)
 {
     test_independent_periodic_oracles_and_numeric_context();
@@ -1019,6 +1066,7 @@ int main(void)
     test_multithreaded_independent_tangent_oracles();
     test_elementary_unary_directed_bounds();
     test_point_sin_cos_match_directed_mpfr();
+    test_trig_endpoint_context_and_dispatch_boundaries();
     test_sin_point_zero();
     test_sin_point_one();
     test_sin_interval_with_maximum();
