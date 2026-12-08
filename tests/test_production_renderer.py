@@ -187,6 +187,47 @@ class ProductionRendererTests(unittest.TestCase):
                 )
                 self.assertEqual((value.lo, value.hi), expected)
 
+    def test_strict_mixed_nested_trig_order_rewrites_only_proven_ranges(self):
+        import ast
+
+        from relgraph_render._engine.formulas.model import parse_formula
+        from relgraph_render._engine.proofs.core import _formula_relation
+
+        source = "sin(sin(x)) > cos(cos(y))"
+        swapped = "cos(cos(y)) < sin(sin(x))"
+        for text in (source, swapped):
+            plain = parse_formula(text)
+            active = parse_formula(text, optimize_for_rendering=True)
+            self.assertEqual(active.source, text)
+            before = plain.constraints[0]
+            after = active.constraints[0]
+            self.assertNotEqual(ast.dump(before.left), ast.dump(after.left))
+            self.assertEqual(
+                ast.unparse(after.right if after.operator == ">" else after.left),
+                "pi / 2",
+            )
+        for text in (
+            "sin(x)>cos(cos(y))",
+            "sin(sin(x))>cos(y)",
+            "sin(sin(1/x))>cos(cos(y))",
+            "sin(sin(x))>=cos(cos(y))",
+            "sin(sin(x))>cos(cos(y));y<0",
+        ):
+            self.assertEqual(
+                [ast.dump(r.left) for r in parse_formula(text).constraints],
+                [ast.dump(r.left) for r in parse_formula(text, optimize_for_rendering=True).constraints],
+            )
+        renderer = ProgressiveRenderer(
+            "x=0", width=16, height=16, library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        for x,y,expected in ((0,0,0),(1.57,0,1),(-1.57,0,0),(1.57,1.57,0)):
+            for text in (source, swapped):
+                result = _formula_relation(
+                    parse_formula(text, optimize_for_rendering=True),
+                    renderer.ops.point(x), renderer.ops.point(y), renderer.ops,
+                )
+                self.assertEqual((result.lo,result.hi),(expected,expected))
+
     def test_bounded_triangle_wave_only_rewrites_proven_range(self):
         import ast
 

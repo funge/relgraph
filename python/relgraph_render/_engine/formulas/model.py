@@ -287,33 +287,82 @@ class _Formula:
         )
 
 
-def _peel_bounded_sine_order_operand(node: ast.expr) -> ast.expr | None:
-    # Both inner trig functions have range [-1, 1] wherever defined, strictly
-    # inside sine's increasing branch [-pi/2, pi/2]. An outer sine therefore
-    # neither changes the operand's domain nor changes its relative order.
+def _call_operand(node: ast.expr, name: str) -> ast.expr | None:
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id == "sin"
+        and node.func.id == name
         and len(node.args) == 1
         and not node.keywords
     ):
-        inner = node.args[0]
-        if (
-            isinstance(inner, ast.Call)
-            and isinstance(inner.func, ast.Name)
-            and inner.func.id in {"sin", "cos"}
-            and len(inner.args) == 1
-            and not inner.keywords
-        ):
-            return inner
+        return node.args[0]
     return None
+
+
+def _bounded_trig_operand(node: ast.expr, outer: str) -> ast.expr | None:
+    """Return the outer argument only if its inner trig guarantees [-1, 1]."""
+    inner = _call_operand(node, outer)
+    if inner is not None and any(_call_operand(inner, name) is not None for name in ("sin", "cos")):
+        return inner
+    return None
+
+
+def _plain_trig_arithmetic(node: ast.expr) -> bool:
+    """Admit a bounded tree of total operations, not a partial-function branch."""
+    pending = [node]
+    visited = 0
+    while pending:
+        item = pending.pop()
+        visited += 1
+        if visited > 96:
+            return False
+        if isinstance(item, ast.Name) and item.id in {"x", "y", "pi"}:
+            continue
+        if isinstance(item, ast.Constant) and type(item.value) in (int, float):
+            try:
+                if math.isfinite(item.value):
+                    continue
+            except OverflowError:
+                pass
+        if isinstance(item, ast.BinOp) and isinstance(item.op, (ast.Add, ast.Sub, ast.Mult)):
+            pending.extend((item.left, item.right))
+            continue
+        if isinstance(item, ast.UnaryOp) and isinstance(item.op, (ast.UAdd, ast.USub)):
+            pending.append(item.operand)
+            continue
+        argument = _call_operand(item, "sin") or _call_operand(item, "cos")
+        if argument is None:
+            return False
+        pending.append(argument)
+    return True
+
+
+def _bounded_sin_cos_order(
+    left: ast.expr, operator: str, right: ast.expr
+) -> tuple[ast.expr, ast.expr] | None:
+    # sin(u) > cos(v) iff u + |v| > pi/2 when u ∈ [-pi/2, pi/2]
+    # and |v| ≤ pi. The inner sin/cos guarantee both ranges. Keep the
+    # exact named pi, not a rounded point, in the transformed comparison.
+    sine, cosine = (left, right) if operator == ">" else (right, left)
+    u = _bounded_trig_operand(sine, "sin")
+    v = _bounded_trig_operand(cosine, "cos")
+    if u is None or v is None or not _plain_trig_arithmetic(u) or not _plain_trig_arithmetic(v):
+        return None
+    total = ast.BinOp(
+        left=u, op=ast.Add(),
+        right=ast.Call(func=ast.Name(id="abs", ctx=ast.Load()), args=[v], keywords=[]),
+    )
+    half_pi = ast.BinOp(
+        left=ast.Name(id="pi", ctx=ast.Load()), op=ast.Div(), right=ast.Constant(value=2)
+    )
+    return (total, half_pi) if operator == ">" else (half_pi, total)
 
 
 def parse_formula(source: str, *, optimize_for_rendering: bool = False) -> _Formula:
     """Keep the canonical tree by default; the progressive renderer opts in."""
     alternatives = []
-    for raw_alternative in raw._iter_raw_alternatives(source):
+    for raw_relations in raw._iter_raw_alternatives(source):
+        raw_alternative = tuple(raw_relations)
         constraints = []
         for relation in raw_alternative:
             operator = relation.operator
@@ -322,10 +371,14 @@ def parse_formula(source: str, *, optimize_for_rendering: bool = False) -> _Form
             simplified_left = _simplify_expr_impl(raw_left, None, optimize_for_rendering)
             simplified_right = _simplify_expr_impl(raw_right, None, optimize_for_rendering)
             if optimize_for_rendering and operator in {"<", ">"}:
-                inner_left = _peel_bounded_sine_order_operand(simplified_left)
-                inner_right = _peel_bounded_sine_order_operand(simplified_right)
+                inner_left = _bounded_trig_operand(simplified_left, "sin")
+                inner_right = _bounded_trig_operand(simplified_right, "sin")
                 if inner_left is not None and inner_right is not None:
                     simplified_left, simplified_right = inner_left, inner_right
+                elif len(raw_alternative) == 1:
+                    ordered = _bounded_sin_cos_order(simplified_left, operator, simplified_right)
+                    if ordered is not None:
+                        simplified_left, simplified_right = ordered
             constraints.append(
                 _Relation(
                     left=simplified_left,
