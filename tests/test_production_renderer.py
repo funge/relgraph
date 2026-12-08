@@ -383,6 +383,91 @@ class ProductionRendererTests(unittest.TestCase):
                     build.reset_mock()
                     self.assertEqual(receipt, [])
 
+    def test_mixed_minmax_phase_requires_two_defined_opposite_witnesses(self):
+        from unittest.mock import patch
+        from relgraph_render._engine.evaluation import linear_pieces as pieces
+        from relgraph_render._engine.formulas.model import parse_formula
+        from relgraph_render._engine.intervals.core import _BOOL_MAYBE
+
+        renderer = ProgressiveRenderer(
+            "x=0", width=16, height=16,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        ops = renderer.ops
+        y = ops.make(.25, .5)
+        receipt = []
+        for source in ("sin(min(x,y))>0", "cos(max(x,y))<1/2"):
+            r = parse_formula(source).alternatives[0][0]
+            x = ops.make(-.5, 1.5)
+            with self.subTest(source=source), patch.object(
+                pieces, "_linear_piece_attempt", return_value=None
+            ) as build:
+                value = pieces._linear_piece_refinement(
+                    r, x, y, ops, True, _BOOL_MAYBE, receipt,
+                )
+                self.assertEqual((value.lo, value.hi), (0, 1))
+                self.assertEqual(len(receipt), 1)
+                self.assertIsNone(receipt[0].attempt)
+                self.assertFalse(pieces._linear_piece_alternative_is_absent(
+                    (r,), x, y, ops, receipt=receipt[:],
+                ))
+                build.assert_not_called()
+                self.assertFalse(pieces._linear_piece_reuse_nonabsence(
+                    receipt[:], (r,), ops.make(-.5, 2), y, ops,
+                ))
+
+        for source, lo, hi in (
+            ("sin(min(x,y))>0", .125, .25),  # Uniform, no false witness.
+            ("sin(min(1/x,y))>0", 0., .25),  # Undefined samples are not false.
+            ("sin(min(x,y))>=0", -.5, .5),  # Closed inequality not admitted.
+            ("sin(x*y)+max(x,y)>0", -.5, .5),  # Selection not in the angle.
+            ("sin(max(x,y,0))>0", -.5, .5),  # Variadic selection not admitted.
+        ):
+            with self.subTest(source=source), patch.object(
+                pieces, "_linear_piece_attempt", return_value=None
+            ) as build:
+                r = parse_formula(source).alternatives[0][0]
+                pieces._linear_piece_refinement(
+                    r, ops.make(lo, hi), y, ops, True, _BOOL_MAYBE, receipt,
+                )
+                build.assert_called_once()
+                self.assertEqual(receipt, [])
+
+    def test_mixed_minmax_phase_preserves_progress_and_mask(self):
+        from unittest.mock import patch
+        from relgraph_render._engine.evaluation import linear_pieces as pieces
+        from relgraph_render.contract import ProgressiveSessionScheduling
+
+        def replay():
+            backend = PythonProgressiveSessionBackend(
+                os.environ["RELGRAPH_TEST_LIBRARY"]
+            )
+            session = backend.create_interactive(
+                ProgressiveSessionRequest(
+                    "sin(min(x,y))>cos(max(x,y))/4",
+                    bounds=(-1., 1., -1., 1.), width=24, height=24,
+                    max_subdivision_depth=3,
+                    scheduling=ProgressiveSessionScheduling.PREVIEW_THEN_REFINE,
+                ),
+                control=lambda: None,
+            )
+            try:
+                return [
+                    progressive_session_snapshot_document(
+                        session.advance(ProgressiveSessionAdvance(budget))
+                    )
+                    for budget in (1, 7, 31, 128, 256)
+                ]
+            finally:
+                session.close()
+
+        with patch.object(
+            pieces, "_is_mixed_truth_probe_candidate",
+            side_effect=pieces._is_bounded_trig_sign_product,
+        ):
+            baseline = replay()
+        self.assertEqual(replay(), baseline)
+
     def test_circle_mask_against_exact_cell_geometry(self):
         renderer = ProgressiveRenderer(
             "x*x+y*y = 1",

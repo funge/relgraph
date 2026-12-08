@@ -4472,6 +4472,22 @@ def _is_bounded_trig_sign_product(relation: _Relation) -> bool:
     return 3 <= factors <= 8
 
 
+def _is_mixed_truth_probe_candidate(relation: _Relation) -> bool:
+    if _is_bounded_trig_sign_product(relation):
+        return True
+    # A min/max in a periodic angle can build guarded pieces for both
+    # orderings before bounding the outer function. Try the same bounded
+    # witness check before that work, not on unrelated min/max terms.
+    return relation.operator in ("<", ">") and any(
+        isinstance(phase, ast.Call)
+        and isinstance(phase.func, ast.Name)
+        and phase.func.id in ("min", "max")
+        and len(phase.args) == 2
+        and not phase.keywords
+        for phase in relation.composite_periodic_phases
+    )
+
+
 def _linear_piece_refinement(
     relation: _Relation,
     x: _CInterval,
@@ -4508,7 +4524,7 @@ def _linear_piece_refinement(
         receipt is not None
         and sources is not None
         and extent is not None
-        and _is_bounded_trig_sign_product(relation)
+        and _is_mixed_truth_probe_candidate(relation)
         and _linear_piece_has_mixed_truth(relation, x, y, ops)
     ):
         receipt.append(
