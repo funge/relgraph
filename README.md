@@ -64,6 +64,7 @@ licensed under the [GNU Affero General Public License, version 3 only](LICENSE)
 (`AGPL-3.0-only`). third-party dependencies retain their own licenses; see
 [notices](notices/README.md).
 
+[GMP and MPFR relinking materials for relgraph iOS 1.3 (743)](https://github.com/funge/relgraph/releases/download/ios-1.3-743-relink-kit/relgraph-ios-1.3-743-relink-kit.tar.xz);
 [GMP and MPFR relinking materials for relgraph iOS 1.1 (737)](https://github.com/funge/relgraph/releases/download/ios-1.1-737-relink-kit/relgraph-ios-1.1-737-relink-kit.tar.xz);
 [GMP and MPFR relinking materials for relgraph iOS 1.0 (733)](https://github.com/funge/relgraph/releases/download/ios-1.0-733-relink-kit/relgraph-ios-1.0-733-relink-kit.tar.xz).
 
