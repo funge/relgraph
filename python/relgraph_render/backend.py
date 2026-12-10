@@ -46,7 +46,6 @@ class PythonProgressiveSessionBackend:
         # edge. The reduced side has half the span AND half the cells.
         if (
             request.undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
-            and request.width * request.height <= 512 * 512
             and len(request.source) <= 2048
             and all(math.isfinite(v) for v in request.bounds)
         ):

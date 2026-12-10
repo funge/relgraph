@@ -77,3 +77,35 @@ class FormulaReflectionTests(unittest.TestCase):
         self.assertEqual(stopped.state,ProgressiveSessionState.CANCELLED)
         self.assertEqual(stopped.raster,before.raster)
         s.close()
+
+    @unittest.skipUnless(os.environ.get("RELGRAPH_TEST_LIBRARY"), "requires built native library")
+    def test_large_rectangular_grid_matches_exact_circle(self):
+        backend = PythonProgressiveSessionBackend(os.environ["RELGRAPH_TEST_LIBRARY"])
+        request = ProgressiveSessionRequest(
+            "x^2+y^2=1", (-2., 2., -3., 3.), 1024, 768,
+            scheduling=ProgressiveSessionScheduling.PREVIEW_THEN_REFINE,
+        )
+        session = backend.create_interactive(request, control=lambda: None)
+        try:
+            self.assertIsInstance(session, _ReflectedSession)
+            for _ in range(2048):
+                frame = session.advance(ProgressiveSessionAdvance(256))
+                if frame.state is not ProgressiveSessionState.ACTIVE:
+                    break
+            self.assertEqual(frame.state, ProgressiveSessionState.COMPLETE)
+            # Coordinates in units of 1/256. The y-step is twice the x-step.
+            # On a closed box the extrema of x^2+y^2 are sums of axis extrema.
+            def limits(lo, hi):
+                a, b = lo * lo, hi * hi
+                return (0 if lo <= 0 <= hi else min(a, b), max(a, b))
+
+            x_extrema = [limits(i, i + 1) for i in range(-512, 512)]
+            y_extrema = [limits(i, i + 2) for i in range(-768, 768, 2)]
+            expected = bytes(
+                xlo + ylo <= 256**2 <= xhi + yhi
+                for ylo, yhi in y_extrema
+                for xlo, xhi in x_extrema
+            )
+            self.assertEqual(frame.raster.data, expected)
+        finally:
+            session.close()
