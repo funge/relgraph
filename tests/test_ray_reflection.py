@@ -20,6 +20,22 @@ class BoxOps:
 
 
 class RayReflectionTests(unittest.TestCase):
+    def test_stream_preserves_spread_order_and_pending_count(self):
+        for width, height in ((1, 1), (37, 51), (81, 63), (1024, 1025)):
+            for rx, ry in ((True, False), (False, True), (True, True)):
+                tiles = _SignReflection(width, height, rx, ry).representative_tiles()
+                xs = range(width // 2 if rx else 0, width, 16)
+                ys = range(height // 2 if ry else 0, height, 16)
+                grid = [(x, y) for y in ys for x in xs]
+                bits = (len(grid) - 1).bit_length()
+                indices = sorted(range(len(grid)), key=lambda i: int(f"{i:0{bits}b}"[::-1], 2))
+                for remaining, index in zip(range(len(grid), 0, -1), indices, strict=True):
+                    self.assertEqual(len(tiles), remaining)
+                    tile = next(tiles)
+                    self.assertEqual((tile.x0, tile.y0), grid[index])
+                self.assertEqual(len(tiles), 0)
+                self.assertIsNone(next(tiles, None))
+
     def test_orbits_partition_odd_rectangular_original_lattice(self):
         x, y = _axis_edges(-10., 10., 35), _axis_edges(-5., 5., 18)
         m = _SignReflection.for_edges(x, y)
@@ -35,6 +51,21 @@ class RayReflectionTests(unittest.TestCase):
         m = _SignReflection.for_edges(tuple(changed), y)
         self.assertFalse(m.reflect_x)
         self.assertTrue(m.reflect_y)
+
+    @unittest.skipUnless(os.environ.get("RELGRAPH_TEST_LIBRARY"), "requires built native library")
+    def test_high_resolution_proof_queues_only_the_current_tile(self):
+        a = r.ProgressiveRenderer(
+            "gcd(x,y)>1", bounds=(-4., 4., -4., 4.), width=1024, height=1024,
+            preview=True, library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        self.assertEqual(a._refine_gcd_primitive_ray_raster(1), 1)
+        self.assertIsNotNone(a._gcd_ray_reflection)
+        self.assertEqual(len(a._gcd_ray_tiles), 1023)
+        self.assertLessEqual(len(a._pending_regions), 2)
+        data = a.snapshot().data
+        pixels = (512 * 1024 + 512, 512 * 1024 + 511,
+                  511 * 1024 + 512, 511 * 1024 + 511)
+        self.assertTrue(all(data[i] == r.Ternary.ABSENT for i in pixels))
 
     def test_boundary_only_and_strict_threshold(self):
         for bounds, direction, perturbed, state in (

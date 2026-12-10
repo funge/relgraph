@@ -33,21 +33,38 @@ class _SignReflection:
         rows = (row, my) if self.reflect_y and my != row else (row,)
         return tuple((x, y) for y in rows for x in columns)
 
-    def representative_tiles(self) -> list[_Region]:
-        # Keep original pixel edges, including the central cell on odd axes.
-        left = self.width // 2 if self.reflect_x else 0
-        bottom = self.height // 2 if self.reflect_y else 0
-        tiles = [
-            _Region(x, min(x + 16, self.width), y, min(y + 16, self.height))
-            for y in range(bottom, self.height, 16)
-            for x in range(left, self.width, 16)
-        ]
-        # Spread early work across the representative area without changing
-        # local tile ownership or the existing proof quantum.
-        bits = (len(tiles) - 1).bit_length()
-        return [
-            tiles[i]
-            for i in sorted(
-                range(len(tiles)), key=lambda i: int(f"{i:0{bits}b}"[::-1], 2)
-            )
-        ]
+    def representative_tiles(self) -> _RepresentativeTiles:
+        return _RepresentativeTiles(self)
+
+
+class _RepresentativeTiles:
+    """Stream the same spread order without sorting or storing raster tiles."""
+
+    def __init__(self, reflection: _SignReflection):
+        self._width, self._height = reflection.width, reflection.height
+        self._left = self._width // 2 if reflection.reflect_x else 0
+        self._bottom = self._height // 2 if reflection.reflect_y else 0
+        self._columns = (self._width - self._left + 15) // 16
+        rows = (self._height - self._bottom + 15) // 16
+        self._count = self._remaining = self._columns * rows
+        self._bits = (self._count - 1).bit_length()
+        self._rank = 0
+
+    def __iter__(self):
+        return self
+
+    def __len__(self):
+        return self._remaining
+
+    def __next__(self) -> _Region:
+        while self._remaining:
+            rank = self._rank
+            self._rank += 1
+            index = int(f"{rank:0{self._bits}b}"[::-1], 2)
+            if index >= self._count:
+                continue
+            self._remaining -= 1
+            row, col = divmod(index, self._columns)
+            x, y = self._left + col * 16, self._bottom + row * 16
+            return _Region(x, min(x + 16, self._width), y, min(y + 16, self._height))
+        raise StopIteration

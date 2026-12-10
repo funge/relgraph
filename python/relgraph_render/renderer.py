@@ -112,7 +112,7 @@ from relgraph_render._engine.rendering.guarded_explicit import (
     _guarded_explicit_state,
 )
 from relgraph_render._engine.evaluation.context import _formula_dependency
-from relgraph_render._engine.rendering.reflection import _SignReflection
+from relgraph_render._engine.rendering.reflection import _RepresentativeTiles, _SignReflection
 from relgraph_render._engine.proofs.gcd_rays import _gcd_primitive_ray_plan
 from relgraph_render._engine.proofs.guarded_gcd_rays import (
     _GuardedGCDRayPlan,
@@ -415,6 +415,7 @@ class ProgressiveRenderer:
         self._gcd_ray_plan: tuple[Fraction, tuple[tuple[int, int], ...]] | None = None
         self._gcd_ray_candidate_cache = None
         self._gcd_ray_reflection: _SignReflection | None = None
+        self._gcd_ray_tiles: _RepresentativeTiles | None = None
         self._guarded_gcd_ray_plan_checked = False
         self._guarded_gcd_ray_plan: _GuardedGCDRayPlan | None = None
         self._explicit_expression = (
@@ -659,6 +660,7 @@ class ProgressiveRenderer:
             (len(self._preview_pending) + len(self._preview_deferred))
             if self._render_phase in {"preview", "preview_ready"}
             else len(self._pending_regions)
+            + (0 if self._gcd_ray_tiles is None else len(self._gcd_ray_tiles))
             + len(self._next_regions)
             + len(self._region_probes)
             + int(self._pending_polygon is not None)
@@ -2506,7 +2508,6 @@ class ProgressiveRenderer:
                 if (
                     self._interactive
                     and self.undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
-                    and self.width * self.height <= 512 * 512
                     and len(self._pending_regions) == 1
                     and self._pending_regions[0] == _Region(0, self.width, 0, self.height)
                 ):
@@ -2514,7 +2515,8 @@ class ProgressiveRenderer:
                     # and its domain are unchanged by either sign flip.
                     reflection = _SignReflection.for_edges(self._x_edges, self._y_edges)
                     if reflection is not None:
-                        self._pending_regions = deque(reflection.representative_tiles())
+                        self._gcd_ray_tiles = reflection.representative_tiles()
+                        self._pending_regions = deque((next(self._gcd_ray_tiles),))
                         self._gcd_ray_reflection = reflection
             # Peel a bounded rectangle off the queue, which owns either
             # untested pixels or one representative per untested orbit.
@@ -2601,11 +2603,14 @@ class ProgressiveRenderer:
             cleared_absent = actual_absent if self._interactive else absent
             if cleared_absent:
                 self._record_clearance("gcd_primitive_ray_raster", None, cleared_absent)
+            if not self._pending_regions and self._gcd_ray_tiles:
+                self._pending_regions.append(next(self._gcd_ray_tiles))
             if not self._pending_regions:
                 self._gcd_primitive_ray_raster_pending = False
                 self._gcd_ray_candidate_cache = None
                 self._gcd_ray_plan = None
                 self._gcd_ray_reflection = None
+                self._gcd_ray_tiles = None
                 self._passes += 1
             return len(states)
         finally:
