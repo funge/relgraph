@@ -525,15 +525,33 @@ class PhaseLifecycleTests(unittest.TestCase):
                 self.assertEqual(snap.state, ProgressiveSessionState.COMPLETE)
                 self.assertEqual(snap.raster.data, bytes(expected))
 
-    def test_unsupported_alternatives_and_large_grids_keep_stock_route(self):
+    def test_unsupported_alternatives_keep_stock_route_even_at_large_sizes(self):
         for source, width, height in (
             ("sin(x)=cos(y) or x=y", 16, 16),
             ("sin(x)=cos(y); x>0", 16, 16),
-            ("sin(x)=cos(y)", 513, 512),
+            ("sin(sqrt(x))=cos(y)", 1024, 1024),
         ):
             with self.subTest(source=source, width=width, height=height):
                 session = self.make_session(source, width=width, height=height)
                 self.assertIsNone(session._renderer._trig_phase_proof)
+
+    def test_coarse_exclusion_has_the_same_work_budget_on_finer_grids(self):
+        # The center square maps to [-1/4, 1/4]^2, so both x+y and
+        # x-y lie in [-1/2, 1/2], which misses every (4k+1)*pi/2.
+        # The full view does contain solutions; this is not a blank plot.
+        for width, height in ((512, 512), (1024, 1024), (1280, 1024)):
+            with self.subTest(width=width, height=height):
+                session = self.make_session(
+                    "sin(x)=cos(y)", width=width, height=height,
+                    bounds=(-2, 2, -2, 2),
+                )
+                self.assertIsNotNone(session._renderer._trig_phase_proof)
+                frame = session.advance(ProgressiveSessionAdvance(128))
+                self.assertLessEqual(frame.counts.classification_attempts, 128)
+                span = bytes([Ternary.ABSENT]) * (width // 8)
+                for row in range(7 * height // 16, 9 * height // 16):
+                    start = row * width + 7 * width // 16
+                    self.assertEqual(frame.raster.data[start:start + len(span)], span)
 
     def test_single_phase_and_absolute_value_match_independent_lattice(self):
         # No cell boundary on this dyadic grid is an irrational phase target.

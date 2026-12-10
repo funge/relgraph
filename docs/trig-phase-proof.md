@@ -28,9 +28,11 @@ Invalid values cannot supply signs; no signs are combined across
 different roots or target brackets.
 
 Admission requires a finite enclosure for every intermediate operation,
-including a nonnegative enclosure for each square root. Unsupported
-operations, partial domains, oversized grids and wide target ranges
-retain the ordinary proof schedule. For admitted interactive renders
+including a nonnegative enclosure for each square root. The interactive
+phase proof has no raster-area cutoff. Its formula size, target count
+per box and retained caches have separate limits. Unsupported operations
+and partial domains keep the ordinary proof schedule. Wide target ranges
+still use box-local admission and fallback. For admitted interactive renders
 the original-grid region sweep runs before richer pixel proofs.
 Inconclusive pixels remain owned by the ordinary refinement queue.
 The sweep uses the existing per-advance work and cancellation budgets.

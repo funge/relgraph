@@ -387,9 +387,10 @@ class ProgressiveRenderer:
         )
         self.ops.configure_repeated_evaluation(self.formula)
         self._trig_phase_proof: _TrigPhaseProof | None = None
-        # Qualify the first sweep only on interactive grids of bounded size.
-        # Larger grids retain the established region/pixel interleaving.
-        if preview and width * height <= 512 * 512:
+        # Phase admission is about the formula and outer box, not the grid.
+        # The phase compiler, per-box targets and retained caches have
+        # independent bounds; the advance budget still governs traversal.
+        if preview:
             trig_phase = _compile_phase_program(self.formula)
             if trig_phase is not None:
                 phase_proof = _TrigPhaseProof(trig_phase, self.ops)
