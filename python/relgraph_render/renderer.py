@@ -458,11 +458,17 @@ class ProgressiveRenderer:
                 for col in range(self.width)
             )
         )
-        self._guarded_explicit_plan = (
-            _guarded_explicit_plan(self.formula, self.ops)
+        guarded = (
+            _guarded_explicit_plan(self.formula, self.ops, allow_reversed=preview)
             if undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
             else None
         )
+        # Reversed guards keep the generic region and joint polygon proofs.
+        # Use their explicit certificate only for an inconclusive pixel.
+        self._guarded_pixel_plan = (
+            guarded if guarded is not None and guarded.reversed_anchor else None
+        )
+        self._guarded_explicit_plan = guarded if self._guarded_pixel_plan is None else None
         self._guarded_explicit_pending = self._guarded_explicit_plan is not None
         self._guarded_explicit: _GuardedExplicit | None = None
         self._relation_union_plan = (
@@ -4266,6 +4272,16 @@ class ProgressiveRenderer:
             if ray_state is not None:
                 self._record_classification(ray_state)
                 return ray_state, f"guarded_gcd_ray_{ray_state.name.lower()}"
+        plan = self._guarded_pixel_plan
+        if plan is not None and can_prove_existence:
+            domain, inward = (x, proof_x) if plan.input_axis == "x" else (y, proof_y)
+            certificate = _guarded_explicit_enclosures(plan, domain, inward, self.ops)
+            state = _guarded_explicit_state(
+                plan, certificate, x, y, proof_x, proof_y, self.ops
+            )
+            if state != Ternary.UNDECIDED:
+                self._record_classification(state)
+                return state, f"guarded_explicit_{state.name.lower()}"
         self._undecided_classifications += 1
         return Ternary.UNDECIDED, "undecided"
 

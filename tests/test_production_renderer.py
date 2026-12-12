@@ -361,9 +361,15 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             self.assertEqual(data[row * 17 + column - 2], Ternary.ABSENT)
 
     def test_no_new_pixel_sweep_for_guards_or_mixed_branches(self):
-        for source in ("x>0;1/x=y", "y>=0;sqrt(y)=x"):
-            self.assertIsNone(self.renderer(source)._guarded_explicit_plan)
+        for source, axis in (("x>0;1/x=y", "x"), ("y>=0;sqrt(y)==x", "y")):
+            r = self.renderer(source)
+            self.assertIsNone(r._guarded_explicit_plan)
+            guard, anchor = r.formula.alternatives[0]
+            self.assertEqual(r._guarded_pixel_plan.input_axis, axis)
+            self.assertIs(r._guarded_pixel_plan.expression, anchor.left)
+            self.assertIs(r._guarded_pixel_plan.guards[0], guard)
         r = self.renderer("x^2=y;y=sin(x)")
+        self.assertIsNone(r._guarded_pixel_plan)
         guard, anchor = r.formula.alternatives[0]
         self.assertIs(r._guarded_explicit_plan.expression, anchor.right)
         self.assertEqual(r._guarded_explicit_plan.guards, (guard,))
@@ -376,6 +382,105 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             plan.alternatives[0].expression, r.formula.alternatives[0][0].right
         )
         self.assertIsNone(plan.alternatives[1])
+
+    def test_reversed_guard_admission_stays_local_and_unambiguous(self):
+        for source in (
+            "x^2=y;x^3=y",
+            "y=x;y=sin(x);x^2=y",
+            "sin(x)<y;x>=0",
+            "atan2(x,-1)=y;x>0",
+            "x*y=y;x>0",
+            "x^2=y;x>0 or x^3=y;x<0",
+        ):
+            with self.subTest(source=source):
+                r = self.renderer(source)
+                self.assertIsNone(r._guarded_pixel_plan)
+                self.assertIsNone(r._relation_union_plan)
+        source = "sin(x)+0.1=y;x>=0"
+        extended = self.renderer(source, undefined_point_mode="removable_limits")
+        self.assertIsNone(extended._guarded_pixel_plan)
+        full = ProgressiveRenderer(
+            source, width=16, height=16, library_path=os.environ["RELGRAPH_TEST_LIBRARY"]
+        )
+        self.assertIsNone(full._guarded_pixel_plan)
+
+    def test_guarded_closed_edge_contact_and_replay_on_both_axes(self):
+        for source, col, row in (
+            ("sin(x)+0.1=y;x>=0", 63, 67),
+            ("y>=0;sin(y)+0.1=x", 67, 63),
+        ):
+            with self.subTest(source=source):
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=(-2, 2, -2, 2),
+                    width=128,
+                    height=128,
+                    preview=True,
+                    max_subdivision_depth=1,
+                    record_classification_boxes=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                for _ in range(512):
+                    if r.complete:
+                        break
+                    r.refine_budget(max_work_quanta=19, time_budget_seconds=1)
+                # Input [-1/32, 0] meets the guard only at zero.
+                # Its output 1/10 lies in [3/32, 4/32].
+                self.assertEqual(r.snapshot().data[row * 128 + col], Ternary.PRESENT)
+                records = [
+                    item
+                    for item in r.recorded_classification_boxes()
+                    if item.proof_path == "guarded_explicit_present"
+                    and (item.screen_x0, item.screen_y0) == (col, 127 - row)
+                ]
+                self.assertEqual(len(records), 1)
+                self.assertEqual(r.classify_recorded_box(records[0]), Ternary.PRESENT)
+
+    def test_failed_contact_keeps_owner_for_retry_and_strict_guard_excludes_it(self):
+        from relgraph_render import renderer as driver
+
+        for guard in ("x>=0", "x>0"):
+            r = ProgressiveRenderer(
+                f"sin(x)+0.1=y;{guard}",
+                bounds=(-1 / 32, 0, 3 / 32, 4 / 32),
+                width=1,
+                height=1,
+                preview=True,
+                library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+            )
+            r.request_refinement()
+            r._pending_regions.clear()
+            r._activate_pixel_job(0, 0)
+            if guard == "x>=0":
+                with patch.object(
+                    driver, "_guarded_explicit_enclosures", side_effect=RuntimeError
+                ):
+                    with self.assertRaises(RuntimeError):
+                        r.refine_budget(max_work_quanta=1, time_budget_seconds=1)
+                self.assertEqual(list(r._active_pixels), [0])
+                self.assertNotIn(0, r._cheap_pixel_attempted)
+                self.assertEqual(r.snapshot().data[0], Ternary.UNDECIDED)
+            r.refine_budget(max_work_quanta=1, time_budget_seconds=1)
+            expected = Ternary.PRESENT if guard == "x>=0" else Ternary.ABSENT
+            self.assertEqual(r.snapshot().data[0], expected)
+
+    def test_joint_exclusions_survive_reversed_guarded_contacts(self):
+        for source in ("sqrt(x)=y;x<0", "x*x=y;y<0", "abs(x)=y;y<0"):
+            with self.subTest(source=source):
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=(-2, 2, -2, 2),
+                    width=9,
+                    height=7,
+                    max_subdivision_depth=1,
+                    preview=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                for _ in range(256):
+                    if r.complete:
+                        break
+                    r.refine_budget(max_work_quanta=19, time_budget_seconds=1)
+                self.assertEqual(r.snapshot().data, bytes([Ternary.ABSENT]) * 63)
 
     def test_reversing_equality_preserves_masks_across_advances(self):
         def render(source):

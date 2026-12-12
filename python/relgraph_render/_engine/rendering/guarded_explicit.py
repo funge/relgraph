@@ -43,6 +43,7 @@ class _GuardedExplicitPlan:
     input_axis: Literal["x", "y"]
     expression: ast.AST
     guards: tuple[_Relation, ...]
+    reversed_anchor: bool = False
 
 
 @dataclass(frozen=True)
@@ -151,7 +152,7 @@ def _guarded_explicit_resources(relations: tuple[_Relation, ...]) -> bool:
 
 
 def _guarded_explicit_plan(
-    formula: _Formula, ops: _IntervalOps
+    formula: _Formula, ops: _IntervalOps, *, allow_reversed: bool = False
 ) -> _GuardedExplicitPlan | None:
     if len(formula.alternatives) != 1:
         return None
@@ -161,6 +162,7 @@ def _guarded_explicit_plan(
     if not _guarded_explicit_resources(relations):
         return None
     plans = []
+    reversed_plans = []
     for relation in relations:
         isolated = replace(formula, alternatives=((relation,),))
         expression = _explicit_column_expression(isolated, ops)
@@ -168,15 +170,24 @@ def _guarded_explicit_plan(
         if expression is None:
             expression = _explicit_row_expression(isolated, ops)
             axis = "y"
-        # Keep the original left-coordinate admission. Skipping settled
-        # outputs changes scheduling only, never the selected anchor.
-        if expression is relation.right:
-            plans.append(
-                _GuardedExplicitPlan(
-                    axis, expression, tuple(r for r in relations if r is not relation)
-                )
+        if expression is None:
+            continue
+        reversed_anchor = expression is relation.left
+        if reversed_anchor and not allow_reversed:
+            continue
+        candidates = reversed_plans if reversed_anchor else plans
+        candidates.append(
+            _GuardedExplicitPlan(
+                axis,
+                expression,
+                tuple(r for r in relations if r is not relation),
+                reversed_anchor=reversed_anchor,
             )
-    return plans[0] if len(plans) == 1 else None
+        )
+    # Preserve the established anchor even if a guard is also a reversed
+    # equality. Never use a reversed choice to break a forward tie.
+    candidates = plans or reversed_plans
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def _guarded_explicit_enclosures(
