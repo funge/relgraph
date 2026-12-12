@@ -18,16 +18,24 @@ from relgraph_render._engine.formulas.model import (
     _Relation,
     _EXACT_DECIMAL_NUMERATOR_ATTR,
     _EXACT_DECIMAL_DENOMINATOR_ATTR,
+    _constant_integer,
+    _exact_linear_form,
+    _exact_polynomial_form,
 )
 from relgraph_render._engine.intervals.core import (
     _bool_and,
     _bool_is_false,
     _bool_is_true,
+    _fraction_interval,
+    _fraction_lower_float,
+    _fraction_upper_float,
+    _rational_root_interval,
 )
 from relgraph_render._engine.intervals.kernel import _CBoolInterval, _CInterval
 from relgraph_render._engine.intervals.logic import Ternary
 from relgraph_render._engine.intervals.registry import _ELEMENTARY_UNARY_FUNCTIONS
 from relgraph_render._engine.proofs.geometry import _midpoint
+from relgraph_render._engine.proofs.periodic_extrema import _attained_affine_extrema
 from relgraph_render._engine.rendering.explicit_columns import (
     _explicit_column_expression,
 )
@@ -228,6 +236,12 @@ def _guarded_explicit_enclosures(
     gap = None
     if not ops.is_empty(inward_input):
         retain(outer, inward_input)
+        # The extremum occurs somewhere in the inward strip. Its guards
+        # must hold throughout that strip at this specific attained value.
+        for value in _attained_affine_extrema(
+            plan.expression, plan.input_axis, inward_input, ranges, ops
+        ):
+            slices.append(_GuardedSlice(inward_input, value))
         points = []
         for point in dict.fromkeys(
             (inward_input.lo, _midpoint(inward_input), inward_input.hi)
@@ -266,6 +280,144 @@ def _guard_truth(
     )
 
 
+def _undo_affine(
+    interval: _CInterval, scale: Fraction, offset: Fraction, ops: _IntervalOps
+) -> _CInterval | None:
+    """Outward preimage of scale*t + offset, including negative scales."""
+    if not scale or not (math.isfinite(interval.lo) and math.isfinite(interval.hi)):
+        return None
+    if any(
+        max(q.numerator.bit_length(), q.denominator.bit_length()) > _MAX_BITS
+        for q in (scale, offset)
+    ):
+        return None
+    endpoints = [(Fraction(t) - offset) / scale for t in (interval.lo, interval.hi)]
+    return ops.make(
+        _fraction_lower_float(min(endpoints)), _fraction_upper_float(max(endpoints))
+    )
+
+
+def _polynomial_preimage(
+    plan: _GuardedExplicitPlan, output: _CInterval, ops: _IntervalOps
+) -> tuple[_CInterval, ...] | None:
+    polynomial = _exact_polynomial_form(plan.expression)
+    if polynomial is None:
+        return None
+    coefficients = [Fraction(0)] * 3
+    for xp, yp, coefficient in polynomial:
+        degree, other = (xp, yp) if plan.input_axis == "x" else (yp, xp)
+        if other or degree > 2:
+            return None
+        coefficients[degree] = coefficient
+    c, b, a = coefficients
+    if not a:
+        linear = _undo_affine(output, b, c, ops)
+        return None if linear is None else (linear,)
+
+    # a*t² + b*t + c = a*(t + shift)² + c - a*shift².
+    shift = b / (2 * a)
+    square = _undo_affine(output, a, c - a * shift * shift, ops)
+    if square is None:
+        return None
+    if square.hi < 0:
+        return ()
+    root = ops.sqrt(square)
+    positive = _undo_affine(root, Fraction(1), shift, ops)
+    negative = _undo_affine(ops.neg(root), Fraction(1), shift, ops)
+    if positive is None or negative is None:
+        return None
+    return positive, negative
+
+
+def _call_preimage(
+    name: str,
+    scale: Fraction,
+    offset: Fraction,
+    domain: _CInterval,
+    output: _CInterval,
+    ops: _IntervalOps,
+) -> tuple[_CInterval, ...] | None:
+    if name in {"sin", "cos"}:
+        # The principal inverse would lose other periods. Certify the full
+        # phase is inside the central section (both sections for cosine).
+        phase = ops.add(
+            ops.mul(_fraction_interval(scale, ops), domain),
+            _fraction_interval(offset, ops),
+        )
+        radius = ops.pi_multiple(1, 2 if name == "sin" else 1).lo
+        if not -radius <= phase.lo <= phase.hi <= radius:
+            return None
+        angle = ops.elementary("asin" if name == "sin" else "acos", output)
+        return (angle,) if name == "sin" else (angle, ops.neg(angle))
+    if name == "exp":
+        return (ops.elementary("ln", output),) if output.lo > 0 else None
+    if name == "ln":
+        return (ops.elementary("exp", output),)
+    if name in {"log2", "log10"}:
+        return (ops.pow_positive_integer_base(2 if name == "log2" else 10, output),)
+    if name == "cbrt":
+        return (ops.mul(ops.mul(output, output), output),)
+    if name in {"sqrt", "abs"}:
+        if output.hi < 0:
+            return ()
+        positive = ops.make(max(0.0, output.lo), output.hi)
+        if name == "sqrt":
+            return (ops.mul(positive, positive),)
+        return positive, ops.neg(positive)
+    return None
+
+
+def _guarded_preimage(
+    plan: _GuardedExplicitPlan,
+    domain: _CInterval,
+    output: _CInterval,
+    ops: _IntervalOps,
+) -> tuple[_CInterval, ...] | None:
+    """Cover every defined input mapping into the outward output interval."""
+    node = plan.expression
+    if not (math.isfinite(output.lo) and math.isfinite(output.hi)):
+        return None
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        form = _exact_linear_form(node.args[0])
+        degree = None
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+        degree = _constant_integer(node.right)
+        if degree is None or degree < 3:
+            return _polynomial_preimage(plan, output, ops)
+        if degree > 8:
+            return None
+        form = _exact_linear_form(node.left)
+    else:
+        return _polynomial_preimage(plan, output, ops)
+    if form is None:
+        return None
+    offset, a, b = form
+    scale, other = (a, b) if plan.input_axis == "x" else (b, a)
+    if other or not scale:
+        return None
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        bands = _call_preimage(node.func.id, scale, offset, domain, output, ops)
+        if bands is None:
+            return None
+    else:
+        assert degree is not None
+        if degree % 2 == 0 and output.hi < 0:
+            return ()
+        root = (
+            ops.cbrt(output)
+            if degree == 3
+            else _rational_root_interval(output, degree, ops)
+        )
+        bands = (root,) if degree % 2 else (root, ops.neg(root))
+    cover = []
+    for band in bands:
+        part = _undo_affine(band, scale, offset, ops)
+        if part is None:
+            return None
+        cover.append(part)
+    return tuple(cover)
+
+
 def _guarded_explicit_state(
     plan: _GuardedExplicitPlan,
     certificate: _GuardedExplicit,
@@ -278,9 +430,16 @@ def _guarded_explicit_state(
     output, inward_output = (y, witness_y) if plan.input_axis == "x" else (x, witness_x)
     if all(v.hi < output.lo or v.lo > output.hi for v in certificate.ranges):
         return Ternary.ABSENT
-    # Only a FULL outward-pixel guard result can add an absence certificate.
-    if any(_bool_is_false(_guard_truth(g, x, y, ops)) for g in plan.guards):
-        return Ternary.ABSENT
+    # Tupper 4.3: any common witness must lie in the outer output
+    # projection. Keep the hull of ALL branches, including partial ones.
+    if plan.guards:
+        output = ops.make(
+            max(output.lo, min(v.lo for v in certificate.ranges)),
+            min(output.hi, max(v.hi for v in certificate.ranges)),
+        )
+        gx, gy = (x, output) if plan.input_axis == "x" else (output, y)
+        if any(_bool_is_false(_guard_truth(g, gx, gy, ops)) for g in plan.guards):
+            return Ternary.ABSENT
     if ops.is_empty(witness_x) or ops.is_empty(witness_y):
         return Ternary.UNDECIDED
 
@@ -300,4 +459,24 @@ def _guarded_explicit_state(
         lo, hi = max(gap.lo, inward_output.lo), min(gap.hi, inward_output.hi)
         if lo <= hi and all_guards(certificate.connecting_input, ops.make(lo, hi)):
             return Ternary.PRESENT
+    # Tupper 4.4.4: discard only inputs excluded by the equation. Every
+    # remaining branch must contradict a guard on the full outer box.
+    if plan.guards:
+        domain = x if plan.input_axis == "x" else y
+        cover = _guarded_preimage(plan, domain, output, ops)
+        if cover is not None:
+            for part in cover:
+                narrowed = ops.intersect(domain, part)
+                if ops.is_empty(narrowed):
+                    continue
+                if narrowed.lo == domain.lo and narrowed.hi == domain.hi:
+                    return Ternary.UNDECIDED
+                gx, gy = (
+                    (narrowed, output) if plan.input_axis == "x" else (output, narrowed)
+                )
+                if not any(
+                    _bool_is_false(_guard_truth(g, gx, gy, ops)) for g in plan.guards
+                ):
+                    return Ternary.UNDECIDED
+            return Ternary.ABSENT
     return Ternary.UNDECIDED

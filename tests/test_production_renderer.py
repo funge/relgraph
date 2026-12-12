@@ -464,6 +464,155 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             expected = Ternary.PRESENT if guard == "x>=0" else Ternary.ABSENT
             self.assertEqual(r.snapshot().data[0], expected)
 
+    def test_strict_contacts_excluded_and_replayed_across_axes(self):
+        for source, col, row in (
+            ("x*x=y;x>0", 64, 63),
+            ("y*y=x;y>0", 63, 64),
+            ("y=x^2;x<0", 63, 63),
+            ("x^3=y;x>0", 64, 63),
+            ("sqrt(x)=y;x<1", 95, 96),
+            ("y=abs(x);x!=0", 64, 63),
+            ("y=1-(2*x+1)^2;x>-0.5", 48, 96),
+            ("x=y;x>0", 64, 63),
+            ("y=sin(x);x>0", 64, 63),
+            ("cos(x)=y;x>0", 64, 96),
+            ("exp(x)=y;x>0", 64, 95),
+            ("y=ln(x);x>1", 96, 63),
+            ("log2(x)=y;x>1", 96, 63),
+            ("log10(x)=y;x>1", 96, 63),
+        ):
+            with self.subTest(source=source):
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=(-2, 2, -2, 2),
+                    width=128,
+                    height=128,
+                    preview=True,
+                    max_subdivision_depth=0,
+                    record_classification_boxes=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                for _ in range(512):
+                    if r.complete:
+                        break
+                    r.refine_budget(max_work_quanta=19, time_budget_seconds=1)
+                self.assertTrue(r.complete)
+                self.assertEqual(r.snapshot().data[row * 128 + col], Ternary.ABSENT)
+                proofs = [
+                    item
+                    for item in r.recorded_classification_boxes()
+                    if item.proof_path == "guarded_explicit_absent"
+                    and (item.screen_x0, item.screen_y0) == (col, 127 - row)
+                ]
+                self.assertEqual(len(proofs), 1)
+                self.assertEqual(r.classify_recorded_box(proofs[0]), Ternary.ABSENT)
+
+    def test_input_cover_retains_both_roots_and_directed_endpoints(self):
+        from relgraph_render._engine.rendering.guarded_explicit import _guarded_preimage
+
+        for expression, output, inputs in (
+            ("x*x", 1, (-1, 1)),
+            ("x*(x+1)", 0, (-1, 0)),
+            ("1-(2*x+1)^2", 0, (-1, 0)),
+            ("(x-0.1)^2", 0, (Fraction(1, 10),)),
+            ("abs(1-3*x)", 1, (0, Fraction(2, 3))),
+            ("sqrt(1-3*x)", 2, (-1,)),
+            ("cbrt(x-1)", -2, (-7,)),
+            ("x^3", -8, (-2,)),
+            ("x^4", 16, (-2, 2)),
+            ("x^5", -32, (-2,)),
+            ("x*3", 1, (Fraction(1, 3),)),
+            ("x/3", math.nextafter(0.0, 1.0), (3 * math.nextafter(0.0, 1.0),)),
+        ):
+            with self.subTest(expression=expression):
+                r = self.renderer(f"y={expression};x!=0")
+                cover = _guarded_preimage(
+                    r._guarded_explicit_plan,
+                    r.ops.make(-10, 10),
+                    r.ops.point(output),
+                    r.ops,
+                )
+                self.assertIsNotNone(cover)
+                for value in inputs:
+                    self.assertTrue(any(c.lo <= value <= c.hi for c in cover))
+        for expression in (
+            "1/x",
+            "x/x",
+            "sqrt(x*x-1)",
+            "tan(x)",
+            "floor(x)",
+            "sin(x)",
+            "cos(x)",
+            "cos(4*x)",
+        ):
+            with self.subTest(expression=expression):
+                r = self.renderer(f"y={expression};x>0")
+                self.assertIsNone(
+                    _guarded_preimage(
+                        r._guarded_explicit_plan,
+                        r.ops.make(-4, 4),
+                        r.ops.point(0),
+                        r.ops,
+                    )
+                )
+
+    def test_projection_never_excludes_a_surviving_witness(self):
+        for source, bounds in (
+            ("y=x^2;x>=0", (0, 1, -1, 0)),
+            ("y=x*x;x<0", (-2, 2, 1, 2)),
+            ("y=x*x;x>0", (0, 1, -1, math.nextafter(0.0, 1.0))),
+            ("y=sqrt(x);x<=1", (0, 1, 1, 2)),
+            ("y=1/x;y<0", (-1, 1, -2, 2)),
+            ("y=x*(x-1);x>0", (0, 1, -0.25, 0)),
+            ("y=cos(x);x<0", (-2, 1, 0, 0.25)),
+            ("y=sin(x);x>3", (3, 4, -0.1, 0.1)),
+            ("y=cos(x);x>6", (6, 7, 1, 2)),
+            ("y=ln(x);x<=1", (-1, 1, 0, 1)),
+            ("y=exp(x);x>=0", (-1, 0, 1, 2)),
+            ("y=x^2;x>0 or y=x;x<=0", (0, 1, -1, 0)),
+        ):
+            with self.subTest(source=source):
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=bounds,
+                    width=1,
+                    height=1,
+                    preview=True,
+                    max_subdivision_depth=0,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                for _ in range(30):
+                    if r.complete:
+                        break
+                    r.refine_budget(max_work_quanta=8, time_budget_seconds=1)
+                self.assertTrue(r.complete)
+                self.assertNotEqual(r.snapshot().data[0], Ternary.ABSENT)
+
+    def test_guarded_extrema_need_a_common_witness_on_the_inward_strip(self):
+        from relgraph_render._engine.rendering.guarded_explicit import (
+            _guarded_explicit_enclosures,
+            _guarded_explicit_state,
+        )
+
+        for source, domain, output, expected in (
+            ("y=sin(x);x>0", (1.5, 1.6), (1, 2), True),
+            ("cos(y+0.1)=x;y<0", (-0.2, -0.01), (1, 2), True),
+            ("y=sin(-x);x>0", (1.5, 1.6), (-2, -1), True),
+            ("sin(x)=y;x<1.55", (1.5, 1.6), (1, 2), False),
+            ("y=sin(x);x<1.55;x>1.58", (1.5, 1.6), (1, 2), False),
+            ("y=sin(x);y<1", (1.5, 1.6), (1, 2), False),
+            ("y=sin(x);x>0", (1.5, 1.57), (1, 2), False),
+            ("y=sin(1/x);x>0", (-0.1, 0.1), (1, 2), False),
+        ):
+            with self.subTest(source=source):
+                r = self.renderer(source)
+                plan = r._guarded_explicit_plan or r._guarded_pixel_plan
+                d, v = r.ops.make(*domain), r.ops.make(*output)
+                x, y = (d, v) if plan.input_axis == "x" else (v, d)
+                certificate = _guarded_explicit_enclosures(plan, d, d, r.ops)
+                state = _guarded_explicit_state(plan, certificate, x, y, x, y, r.ops)
+                self.assertEqual(state == Ternary.PRESENT, expected)
+
     def test_joint_exclusions_survive_reversed_guarded_contacts(self):
         for source in ("sqrt(x)=y;x<0", "x*x=y;y<0", "abs(x)=y;y<0"):
             with self.subTest(source=source):
