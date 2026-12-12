@@ -8,6 +8,8 @@ import math
 import os
 import unittest
 from fractions import Fraction
+from unittest.mock import patch
+from relgraph_render._engine.rendering import relation_unions
 from relgraph_render.renderer import ProgressiveRenderer
 from relgraph_render.logic import Ternary
 from relgraph_render.backend import PythonProgressiveSessionBackend
@@ -156,6 +158,103 @@ class ExplicitExtremumTests(unittest.TestCase):
             self.assertEqual(
                 _explicit_column_state(column, output, output, ops), expected
             )
+
+
+@unittest.skipUnless(
+    os.environ.get("RELGRAPH_TEST_LIBRARY"), "explicit public kernel required"
+)
+class ExplicitUnionStripTests(unittest.TestCase):
+    def renderer(self, source):
+        return ProgressiveRenderer(
+            source,
+            bounds=(-2, 2, -2, 2),
+            width=7,
+            height=5,
+            max_subdivision_depth=0,
+            record_classification_boxes=True,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+
+    def test_one_certificate_per_branch_and_input_strip_across_advances(self):
+        for source, strips in (
+            ("y=sin(x)+0.1 or y=cos(x)+0.1", 7),
+            ("x=sin(y)+0.1 or x=cos(y)+0.1", 5),
+            ("y=x;x<0 or y=-x;x>=0", 7),
+        ):
+            with self.subTest(source=source):
+                renderer = self.renderer(source)
+                with patch.object(
+                    relation_unions,
+                    "_guarded_explicit_enclosures",
+                    wraps=relation_unions._guarded_explicit_enclosures,
+                ) as build:
+                    for _ in range(35):
+                        renderer.refine_budget(
+                            max_regions=1, max_boxes=0, time_budget_seconds=1
+                        )
+                    self.assertEqual(build.call_count, 2 * strips)
+                records = renderer.recorded_classification_boxes()
+                self.assertEqual(len(records), 35)
+                self.assertEqual(
+                    {(r.screen_x0, r.screen_y0) for r in records},
+                    {(x, y) for x in range(7) for y in range(5)},
+                )
+                for record in records:
+                    self.assertEqual(record.source, "relation_union")
+                    self.assertEqual(renderer.classify_recorded_box(record), record.state)
+
+    def test_preview_cleanup_stops_at_first_unknown_and_retry_keeps_it(self):
+        from relgraph_render.traversal import _Region
+
+        for source, width, height, known in (
+            ("y=x+258 or y=x+259", 2, 260, _Region(0, 1, 0, 257)),
+            ("x=y+258 or x=y+259", 260, 2, _Region(0, 257, 0, 1)),
+        ):
+            with self.subTest(source=source):
+                renderer = ProgressiveRenderer(
+                    source,
+                    bounds=(0, width, 0, height),
+                    width=width,
+                    height=height,
+                    preview=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                # The first 257 output cells end below 258. Only the next
+                # cell touches the first branch at the closed edge.
+                renderer._paint(known, Ternary.ABSENT, clearance_source="preview")
+                renderer.request_refinement()
+                initial = list(renderer._pending_regions)
+                renderer.refine_budget(max_work_quanta=0)
+                self.assertEqual(list(renderer._pending_regions), initial)
+                for offset in (256, 257):
+                    self.assertFalse(renderer._interactive_region_quantum())
+                    region = renderer._pending_regions[0]
+                    self.assertEqual(
+                        (region.x0, region.y0),
+                        (0, offset) if width == 2 else (offset, 0),
+                    )
+                owner = list(renderer._pending_regions)
+                with patch.object(
+                    relation_unions, "_guarded_explicit_state", side_effect=RuntimeError
+                ):
+                    with self.assertRaises(RuntimeError):
+                        renderer._interactive_region_quantum()
+                self.assertEqual(list(renderer._pending_regions), owner)
+                self.assertTrue(renderer._interactive_region_quantum())
+                data = renderer.snapshot().data
+                self.assertEqual(data[region.y0 * width + region.x0], Ternary.PRESENT)
+                self.assertEqual(data.count(Ternary.ABSENT), 257)
+                self.assertEqual(data.count(Ternary.PRESENT), 1)
+                self.assertEqual(data[-1], Ternary.UNDECIDED)
+
+    def test_mixed_and_unsupported_branches_keep_row_order(self):
+        for source in ("y=x^2 or x=y^2", "y=x^2 or x*y=1"):
+            with self.subTest(source=source):
+                renderer = self.renderer(source)
+                renderer.refine_budget(max_regions=7, max_boxes=0, time_budget_seconds=1)
+                records = renderer.recorded_classification_boxes()
+                self.assertEqual([r.screen_x0 for r in records], list(range(7)))
+                self.assertEqual(len({r.screen_y0 for r in records}), 1)
 
 
 class ProductionRendererTests(unittest.TestCase):

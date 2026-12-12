@@ -34,6 +34,7 @@ _MAX_NODES = 256
 class _RelationUnionPlan:
     # None retains an unsupported ORIGINAL alternative, never an absence proof.
     alternatives: tuple[_GuardedExplicitPlan | None, ...]
+    input_axis: Literal["x", "y"] | None
 
 
 @dataclass(frozen=True)
@@ -95,9 +96,12 @@ def _relation_union_plan(
         plans.append(
             None if expression is None else _GuardedExplicitPlan(axis, expression, ())
         )
-    return (
-        _RelationUnionPlan(tuple(plans)) if any(p is not None for p in plans) else None
-    )
+    if not any(p is not None for p in plans):
+        return None
+    # Tupper §§4.3, 4.5: keep the input strip fixed across output pixels.
+    # Mixed and unsupported alternatives retain the original row order.
+    axes = {p.input_axis if p is not None else None for p in plans}
+    return _RelationUnionPlan(tuple(plans), axes.pop() if len(axes) == 1 else None)
 
 
 def _relation_union_cache(plan: _RelationUnionPlan) -> _RelationUnionCache:

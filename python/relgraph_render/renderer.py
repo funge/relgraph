@@ -101,6 +101,7 @@ from relgraph_render._engine.rendering.explicit_rows import (
 )
 from relgraph_render._engine.rendering.relation_unions import (
     _RelationUnionCache,
+    _RelationUnionPlan,
     _relation_union_plan,
     _relation_union_cache,
     _relation_union_state,
@@ -2314,10 +2315,64 @@ class ProgressiveRenderer:
             self._explicit_row_pending = False
             self._passes += 1
 
+    def _consume_explicit_prefix(
+        self, region: _Region, tile: _Region, *, column_first: bool
+    ) -> None:
+        # Queue the rest of the current input strip before subsequent strips.
+        self._pending_regions.popleft()
+        if column_first:
+            if region.x1 > tile.x1:
+                self._pending_regions.appendleft(
+                    _Region(tile.x1, region.x1, region.y0, region.y1)
+                )
+            if region.y1 > tile.y1:
+                self._pending_regions.appendleft(
+                    _Region(tile.x0, tile.x1, tile.y1, region.y1)
+                )
+        else:
+            if region.y1 > tile.y1:
+                self._pending_regions.appendleft(
+                    _Region(region.x0, region.x1, tile.y1, region.y1)
+                )
+            if region.x1 > tile.x1:
+                self._pending_regions.appendleft(
+                    _Region(tile.x1, region.x1, tile.y0, tile.y1)
+                )
+
     def _refine_relation_union_region(self) -> None:
         plan = self._relation_union_plan
         assert plan is not None
         region = self._pending_regions[0]
+        column_first = plan.input_axis == "x"
+        start = region.y0 * self.width + region.x0
+        if (
+            self._interactive
+            and plan.input_axis is not None
+            and self._data[start] != Ternary.UNDECIDED
+        ):
+            # P §§8–9: refine only unresolved pixels. Retire a bounded run
+            # already proved by preview, without charging another proof.
+            stride = self.width if column_first else 1
+            length = region.y1 - region.y0 if column_first else region.x1 - region.x0
+            prefix = self._data[start : start + min(length, 256) * stride : stride]
+            unknown = prefix.find(Ternary.UNDECIDED)
+            count = len(prefix) if unknown < 0 else unknown
+            x, y = region.x0, region.y0
+            known = _Region(
+                x, x + (1 if column_first else count),
+                y, y + (count if column_first else 1),
+            )
+            self._consume_explicit_prefix(region, known, column_first=column_first)
+        else:
+            self._classify_relation_union_pixel(plan, region)
+        if not self._pending_regions:
+            self._relation_union_pending = False
+            self._relation_union = None
+            self._passes += 1
+
+    def _classify_relation_union_pixel(
+        self, plan: _RelationUnionPlan, region: _Region
+    ) -> None:
         queue_length = len(self._pending_regions)
         tile = _Region(region.x0, region.x0 + 1, region.y0, region.y0 + 1)
         x, y = self._region_intervals(tile)
@@ -2341,15 +2396,7 @@ class ProgressiveRenderer:
             self._record_phase_elapsed("relation_union", duration)
         # Commit only after the atomic bounded merge. Failed attempts retain
         # the owner, uncharged counters and keyed valid branch certificates.
-        self._pending_regions.popleft()
-        if region.y1 > tile.y1:
-            self._pending_regions.appendleft(
-                _Region(region.x0, region.x1, tile.y1, region.y1)
-            )
-        if region.x1 > tile.x1:
-            self._pending_regions.appendleft(
-                _Region(tile.x1, region.x1, tile.y0, tile.y1)
-            )
+        self._consume_explicit_prefix(region, tile, column_first=plan.input_axis == "x")
         self._record_classification(state)
         cleared = 0
         if state == Ternary.UNDECIDED:
@@ -2391,10 +2438,6 @@ class ProgressiveRenderer:
             self._classification_record_since(marker), cleared
         )
         self._region_wave_position += 1
-        if not self._pending_regions:
-            self._relation_union_pending = False
-            self._relation_union = None
-            self._passes += 1
 
     def _refine_guarded_explicit_region(self) -> None:
         # Guarded proofs are pixel-local. The cached anchor belongs to one
@@ -2427,29 +2470,11 @@ class ProgressiveRenderer:
             duration = perf_counter() - start
             self._record_phase_elapsed("guarded_explicit", duration)
         # An exception retains queue owner, cached valid anchor and counters.
-        self._pending_regions.popleft()
-        if plan.input_axis == "x":
-            if region.x1 > tile.x1:
-                self._pending_regions.appendleft(
-                    _Region(tile.x1, region.x1, region.y0, region.y1)
-                )
-            if region.y1 > tile.y1:
-                self._pending_regions.appendleft(
-                    _Region(tile.x0, tile.x1, tile.y1, region.y1)
-                )
-            else:
-                self._guarded_explicit = None
-        else:
-            if region.y1 > tile.y1:
-                self._pending_regions.appendleft(
-                    _Region(region.x0, region.x1, tile.y1, region.y1)
-                )
-            if region.x1 > tile.x1:
-                self._pending_regions.appendleft(
-                    _Region(tile.x1, region.x1, tile.y0, tile.y1)
-                )
-            else:
-                self._guarded_explicit = None
+        column_first = plan.input_axis == "x"
+        self._consume_explicit_prefix(region, tile, column_first=column_first)
+        strip_complete = region.y1 == tile.y1 if column_first else region.x1 == tile.x1
+        if strip_complete:
+            self._guarded_explicit = None
         self._record_classification(state)
         cleared = 0
         if state == Ternary.UNDECIDED:
