@@ -14,7 +14,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import Callable, Iterable, Iterator, cast
 
 from relgraph_parser import raw
@@ -151,6 +151,23 @@ class _Relation:
             _collect_exact_affine_periodic_calls((self.left, self.right), calls)
         object.__setattr__(self, "composite_periodic_phases", tuple(phases))
         object.__setattr__(self, "affine_periodic_calls", tuple(calls))
+
+    @cached_property
+    def repeats_angular_expression(self) -> bool:
+        """Limit scalar box caching to repeated angles on this finalized tree."""
+        seen: set[str] = set()
+        for root in (self.left, self.right):
+            for node in ast.walk(root):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "atan2"
+                ):
+                    key = _expression_cache_key_uncached(node)
+                    if key in seen:
+                        return True
+                    seen.add(key)
+        return False
 
     def is_x_power_x_relation(self) -> bool:
         if self.operator not in ("=", "=="):

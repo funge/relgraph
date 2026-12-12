@@ -7,9 +7,12 @@ import json
 import math
 import os
 import unittest
+from contextlib import nullcontext
 from fractions import Fraction
 from unittest.mock import patch
-from relgraph_render._engine.proofs import core
+from relgraph_render._engine.evaluation.context import _IntervalOps
+from relgraph_render._engine.formulas.model import parse_formula
+from relgraph_render._engine.proofs import core, residuals, sign_change
 from relgraph_render._engine.rendering import relation_unions
 from relgraph_render.renderer import ProgressiveRenderer
 from relgraph_render.logic import Ternary
@@ -19,6 +22,127 @@ from relgraph_render.contract import (
     ProgressiveSessionRequest,
     progressive_session_snapshot_document,
 )
+
+
+@unittest.skipUnless(os.environ.get("RELGRAPH_TEST_LIBRARY"), "native kernel required")
+class ResidualBoxCacheTests(unittest.TestCase):
+    def relation(self, source):
+        return parse_formula(source).constraints[0]
+
+    def test_repeated_angle_requires_identical_operands_and_decimal_annotations(self):
+        for source, expected in (
+            ("atan2(y,x)+atan2(y,x)^2=1", True),
+            ("atan2(y,x)=sin(atan2(y,x))", True),
+            ("atan2(y,x)+atan2(x,y)^2=1", False),
+            ("atan2(y,x+0.1)=sin(atan2(y,x+0.10000000000000001))", False),
+            ("sin(x)+sin(x)=0", False),
+        ):
+            with self.subTest(source=source):
+                self.assertIs(
+                    self.relation(source).repeats_angular_expression, expected
+                )
+
+    def test_identical_residuals_and_less_work_without_reuse_across_boxes(self):
+        original = residuals._relation_residual
+        angle = _IntervalOps.atan2
+        for source, bounds in (
+            ("atan2(y,x)+atan2(y,x)^2=1", (1, 2, 0.25, 2)),
+            ("atan2(y,x)+atan2(y,x)^2=1", (-2, -1, -0.25, 0.25)),
+            ("atan2(y,x)+atan2(y,x)^2=1", (-1, 1, -1, 1)),
+            ("(atan2(y,x)+atan2(y,x)^2)/y=1", (1, 2, -0.25, 0.25)),
+        ):
+            with self.subTest(source=source, bounds=bounds):
+                relation = self.relation(source)
+                counts = []
+                outcomes = []
+                for enabled in (False, True):
+                    ops = _IntervalOps(os.environ["RELGRAPH_TEST_LIBRARY"])
+                    x, y = ops.make(*bounds[:2]), ops.make(*bounds[2:])
+                    calls = 0
+                    caches = []
+                    boxes = []
+
+                    def counted(owner, y, x):
+                        nonlocal calls
+                        calls += 1
+                        return angle(owner, y, x)
+
+                    def observe(rel, x, y, owner, *, local_cache):
+                        self.assertEqual(len(local_cache), 0)
+                        caches.append(local_cache)
+                        value = original(
+                            rel,
+                            x,
+                            y,
+                            owner,
+                            local_cache=local_cache if enabled else None,
+                        )
+                        boxes.append(
+                            (
+                                bytes(x),
+                                bytes(y),
+                                bytes(value.interval),
+                                value.defined.lo,
+                                value.defined.hi,
+                                value.continuous,
+                            )
+                        )
+                        return value
+
+                    with (
+                        patch.object(_IntervalOps, "atan2", counted),
+                        patch.object(residuals, "_relation_residual", observe),
+                    ):
+                        charts = sign_change._continuous_residual_chart_search(
+                            relation, x, y, ops
+                        )
+                    self.assertEqual(len({id(c) for c in caches}), len(boxes))
+                    counts.append(calls)
+                    outcomes.append((boxes, charts.subdivisions, len(charts.charts)))
+                self.assertEqual(*outcomes)
+                self.assertLess(counts[1], counts[0])
+
+    def test_sign_change_requires_a_defined_connected_chart(self):
+        relation = self.relation("atan2(y,x)+atan2(y,x)=0")
+        ops = _IntervalOps(os.environ["RELGRAPH_TEST_LIBRARY"])
+        for bounds, present in (
+            ((1, 2, -1, 1), True),
+            ((-2, -1, -1, 1), False),  # opposite signs across the cut
+            ((0, 0, 0, 0), False),  # undefined
+            ((-2, -1, 0, 0), False),  # angle pi, not zero
+        ):
+            with self.subTest(bounds=bounds):
+                result = sign_change._continuous_residual_sign_change_search(
+                    relation, ops.make(*bounds[:2]), ops.make(*bounds[2:]), ops
+                )
+                self.assertEqual(
+                    result.proof != sign_change._SignChangeProofKind.NONE, present
+                )
+
+    def test_bindings_and_custom_evaluators_use_uncached_call(self):
+        class CustomOps(_IntervalOps):
+            pass
+
+        repeated = self.relation("atan2(y,x)+atan2(y,x)^2=1")
+        original = residuals._relation_residual
+        for cls, rel, bound in (
+            (_IntervalOps, repeated, True),
+            (CustomOps, repeated, False),
+            (_IntervalOps, self.relation("atan2(y,x)=0"), False),
+        ):
+            ops = cls(os.environ["RELGRAPH_TEST_LIBRARY"])
+            x, y = ops.make(1, 2), ops.make(2, 3)
+            search = sign_change._ContinuousResidualCharts(rel, x, y, ops)
+            # The binding can change after iterator construction.
+            with (
+                ops.bind_eval_sets({}) if bound else nullcontext(),
+                patch.object(
+                    residuals, "_relation_residual", wraps=original
+                ) as evaluate,
+            ):
+                next(search)
+                evaluate.assert_called_once_with(rel, x, y, ops)
+
 
 SOURCES = (
     "x*x+y*y = 1",

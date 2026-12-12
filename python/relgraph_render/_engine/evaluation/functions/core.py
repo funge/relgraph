@@ -133,7 +133,7 @@ _LOCAL_EVAL_CACHE_MAX_ENTRIES = 2048
 
 
 class _LocalEvalCache(dict[str, _EvalResult]):
-    """Disposable one-point results; never enable the persistent owner cache."""
+    """Disposable scalar results for one box or point, without owner-cache reuse."""
 
     def __setitem__(self, key: str, value: _EvalResult) -> None:
         if len(self) >= _LOCAL_EVAL_CACHE_MAX_ENTRIES and key not in self:

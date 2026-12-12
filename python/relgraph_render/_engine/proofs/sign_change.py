@@ -211,9 +211,20 @@ class _ContinuousResidualCharts(Iterator[_ResidualChart]):
         while self._pending and self._processed < _RESIDUAL_CHART_MAX_BOXES:
             box = self._pending.popleft()
             self._processed += 1
-            residual = _residuals._relation_residual(
-                self._relation, box.x, box.y, self._ops
-            )
+            # Tupper §4.5: share full scalar results only within this box.
+            if (
+                type(self._ops) is _IntervalOps
+                and self._ops._eval_set_scope is None
+                and type(self._relation) is _Relation
+                and self._relation.repeats_angular_expression
+            ):
+                residual = _residuals._relation_residual(
+                    self._relation, box.x, box.y, self._ops, local_cache=_LocalEvalCache()
+                )
+            else:
+                residual = _residuals._relation_residual(
+                    self._relation, box.x, box.y, self._ops
+                )
             if residual.continuous:
                 self.charts_found += 1
                 return _ResidualChart(box.x, box.y, residual)
