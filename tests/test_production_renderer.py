@@ -452,6 +452,73 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
         )
         self.assertIsNone(full._guarded_pixel_plan)
 
+    def test_singleton_proof_before_polygon_retries_and_replays(self):
+        from relgraph_render import renderer as driver
+
+        for source, bounds, expected in (
+            ("sin(1/x)=y;x>0", (0, 1 / 32, 1, 1.125), Ternary.PRESENT),
+            ("cos(1/y)=x;y>0", (1, 1.125, 0, 1 / 32), Ternary.PRESENT),
+            ("x*x=y;x>0", (0, 1 / 32, -1 / 32, 0), Ternary.ABSENT),
+        ):
+            with self.subTest(source=source):
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=bounds,
+                    width=1,
+                    height=1,
+                    preview=True,
+                    record_classification_boxes=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                r.request_refinement()
+                (owner,) = r._pending_regions
+                with patch.object(
+                    driver, "_guarded_explicit_enclosures", side_effect=RuntimeError
+                ):
+                    with self.assertRaises(RuntimeError):
+                        r._interactive_region_quantum()
+                self.assertEqual(list(r._pending_regions), [owner])
+                self.assertIsNone(r._inflight_region)
+                self.assertEqual(r.snapshot().data[0], Ternary.UNDECIDED)
+                with patch.object(
+                    r, "_try_linear_polygon_region", side_effect=AssertionError
+                ):
+                    r._interactive_region_quantum()
+                self.assertEqual(r.snapshot().data[0], expected)
+                self.assertFalse(r._pending_regions)
+                self.assertFalse(r._pixel_jobs)
+                record = r.recorded_classification_boxes()[-1]
+                self.assertEqual(record.source, "cheap_pixel")
+                self.assertEqual(
+                    record.proof_path, f"guarded_explicit_{expected.name.lower()}"
+                )
+                self.assertEqual(record.cleared_pixels, int(expected == Ternary.ABSENT))
+                self.assertEqual(r.classify_recorded_box(record), expected)
+
+    def test_excluded_pole_keeps_original_singleton_fallback(self):
+        r = ProgressiveRenderer(
+            "sin(1/x)=y;x=0",
+            bounds=(0, 1 / 32, 1, 1.125),
+            width=1,
+            height=1,
+            preview=True,
+            record_classification_boxes=True,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        r.request_refinement()
+        (owner,) = r._pending_regions
+        with patch.object(
+            r, "_try_linear_polygon_region", wraps=r._try_linear_polygon_region
+        ) as polygon:
+            r._interactive_region_quantum()
+        polygon.assert_called_once()
+        self.assertIs(polygon.call_args.args[0], owner)
+        self.assertEqual(
+            [item.source for item in r.recorded_classification_boxes()][:2],
+            ["cheap_pixel", "region_pixel"],
+        )
+        self.assertEqual(r.snapshot().data[0], Ternary.UNDECIDED)
+
     def test_guarded_partial_phase_replay_on_both_axes(self):
         # The inward half [1/64, 1/32] attains every value in [-1, 1].
         # No single binary sample proves all of these narrow rows.

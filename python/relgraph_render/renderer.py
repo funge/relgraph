@@ -2867,20 +2867,32 @@ class ProgressiveRenderer:
 
         phase_first = self._trig_phase_proof is not None
         if region.is_pixel:
-            x_interval, y_interval = self._region_intervals(region)
-            wx, wy = self._region_witness_intervals(region) if phase_first else (None, None)
-            record_marker = self._classification_record_marker()
-            state = self._classify_box(
-                x_interval,
-                y_interval,
-                allow_existence_proof=phase_first,
-                witness_x=wx,
-                witness_y=wy,
-                allow_mod_phase_section_absence=False,
-                profile_source="region_pixel",
-                phase_region_attempt=phase_attempt,
-                trace_context=trace_context,
-            )
+            state = Ternary.UNDECIDED
+            if self._guarded_pixel_plan is not None and not phase_first:
+                # Tupper §§4.3, 4.4.2. Only a singleton can be settled
+                # by one contained witness. Preserve the region and joint
+                # polygon fallbacks on a miss, including the original owner.
+                record_marker = self._classification_record_marker()
+                try:
+                    state = self._classify_cheap_pixel(region, trace_context)
+                except BaseException:
+                    self._linear_polygon_prepare_failed = True
+                    raise
+            if state == Ternary.UNDECIDED:
+                x_interval, y_interval = self._region_intervals(region)
+                wx, wy = self._region_witness_intervals(region) if phase_first else (None, None)
+                record_marker = self._classification_record_marker()
+                state = self._classify_box(
+                    x_interval,
+                    y_interval,
+                    allow_existence_proof=phase_first,
+                    witness_x=wx,
+                    witness_y=wy,
+                    allow_mod_phase_section_absence=False,
+                    profile_source="region_pixel",
+                    phase_region_attempt=phase_attempt,
+                    trace_context=trace_context,
+                )
             record_index = self._classification_record_since(record_marker)
             if state == Ternary.UNDECIDED:
                 lcm_marker = self._classification_record_marker()
