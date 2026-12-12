@@ -4,76 +4,21 @@ from __future__ import annotations
 
 from relgraph_render._engine.intervals.logic import Ternary
 from relgraph_render._engine.intervals.kernel import _CInterval
-from relgraph_render._engine.intervals.registry import _ELEMENTARY_UNARY_FUNCTIONS
+from relgraph_render._engine.rendering.explicit_equality import _explicit_expression
 from relgraph_render._engine.evaluation.context import _EvalSet
 from relgraph_render._engine.formulas.model import _Formula
 from relgraph_render._engine.evaluation.context import _IntervalOps
 from relgraph_render._engine.intervals.core import _bool_is_true
-from relgraph_render._engine.formulas.model import _constant_integer
 from relgraph_render._engine.evaluation.functions.core import _eval_expr_set
-from relgraph_render._engine.formulas.model import (
-    _exact_named_constant_binary64_interval,
-)
 from relgraph_render._engine.proofs import geometry as _geometry
 from relgraph_render._engine.proofs.periodic_extrema import _attained_affine_extrema
-from relgraph_render._engine.formulas.model import _is_name
 import ast
 from dataclasses import dataclass
 import math
 
 
 def _explicit_row_expression(formula: _Formula, ops: _IntervalOps) -> ast.AST | None:
-    """Bounded R11 admission; no isolation, guards, or specialized power domains."""
-    if len(formula.alternatives) != 1 or len(formula.alternatives[0]) != 1:
-        return None
-    relation = formula.alternatives[0][0]
-    if (
-        relation.operator not in {"=", "=="}
-        or not _is_name(relation.left, "x")
-        or ops.expression_dependency(relation.right) != "y"
-    ):
-        return None
-
-    def supported(node: ast.AST) -> bool:
-        if isinstance(node, ast.Constant):
-            return isinstance(node.value, (int, float)) and not isinstance(
-                node.value, bool
-            )
-        if isinstance(node, ast.Name):
-            return (
-                node.id == "y"
-                or _exact_named_constant_binary64_interval(node) is not None
-            )
-        if isinstance(node, ast.UnaryOp):
-            return isinstance(node.op, (ast.UAdd, ast.USub)) and supported(node.operand)
-        if isinstance(node, ast.BinOp):
-            operation = isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)) or (
-                isinstance(node.op, ast.Pow)
-                and _constant_integer(node.right) is not None
-            )
-            return operation and supported(node.left) and supported(node.right)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            return (
-                node.func.id
-                in {
-                    "abs",
-                    "atan",
-                    "cbrt",
-                    "ceil",
-                    "cos",
-                    "floor",
-                    "log2",
-                    "sin",
-                    "sqrt",
-                    "tan",
-                    *_ELEMENTARY_UNARY_FUNCTIONS,
-                }
-                and len(node.args) == 1
-                and supported(node.args[0])
-            )
-        return False
-
-    return relation.right if supported(relation.right) else None
+    return _explicit_expression(formula, ops, "y")
 
 
 def _explicit_row_enclosures(

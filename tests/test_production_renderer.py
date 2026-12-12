@@ -164,6 +164,126 @@ class ExplicitExtremumTests(unittest.TestCase):
 @unittest.skipUnless(
     os.environ.get("RELGRAPH_TEST_LIBRARY"), "explicit public kernel required"
 )
+class ExplicitEqualityOrderTests(unittest.TestCase):
+    def renderer(self, source, **kwargs):
+        return ProgressiveRenderer(
+            source,
+            bounds=(-2, 2, -2, 2),
+            width=17,
+            height=13,
+            max_subdivision_depth=1,
+            preview=True,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+            **kwargs,
+        )
+
+    def test_original_expression_and_unchanged_coordinate_tie(self):
+        for source, column, side in (
+            ("sin(x)+0.1=y", True, "left"),
+            ("1/y==x", False, "left"),
+            ("y=x", True, "right"),
+            ("x=y", False, "right"),
+        ):
+            with self.subTest(source=source):
+                r = self.renderer(source)
+                relation = r.formula.alternatives[0][0]
+                self.assertIs(
+                    r._explicit_expression if column else r._explicit_row_expression,
+                    getattr(relation, side),
+                )
+                self.assertIsNone(
+                    r._explicit_row_expression if column else r._explicit_expression
+                )
+
+    def test_no_new_operators_dependencies_or_domain_modes(self):
+        for source in (
+            "1=y",
+            "x^2<y",
+            "x^2!=y",
+            "x*y=y",
+            "x=y+x",
+            "sin(x)=y*y",
+            "atan2(x,-1)=y",
+            "x^x=y",
+            "mod(y,1)=x",
+        ):
+            with self.subTest(source=source):
+                r = self.renderer(source)
+                self.assertIsNone(r._explicit_expression)
+                self.assertIsNone(r._explicit_row_expression)
+        r = self.renderer("sin(x)/x=y", undefined_point_mode="removable_limits")
+        self.assertIsNone(r._explicit_expression)
+
+    def test_floor_contacts_on_closed_edges_without_bridging_a_jump(self):
+        r = ProgressiveRenderer(
+            "floor(y)=x",
+            bounds=(-2, 2, -2, 2),
+            width=17,
+            height=16,
+            max_subdivision_depth=1,
+            preview=True,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        for _ in range(512):
+            if r.complete:
+                break
+            r.refine_budget(max_work_quanta=79, time_budget_seconds=1)
+        self.assertTrue(r.complete)
+        data = r.snapshot().data
+        # Each row reaches a new integer only at its upper endpoint.
+        # Intermediate x values across the jump are never attained.
+        for row, column in ((3, 4), (11, 12)):
+            self.assertEqual(data[row * 17 + column], Ternary.PRESENT)
+            self.assertEqual(data[row * 17 + column - 2], Ternary.ABSENT)
+
+    def test_no_new_pixel_sweep_for_guards_or_mixed_branches(self):
+        for source in ("x>0;1/x=y", "y>=0;sqrt(y)=x"):
+            self.assertIsNone(self.renderer(source)._guarded_explicit_plan)
+        r = self.renderer("x^2=y;y=sin(x)")
+        guard, anchor = r.formula.alternatives[0]
+        self.assertIs(r._guarded_explicit_plan.expression, anchor.right)
+        self.assertEqual(r._guarded_explicit_plan.guards, (guard,))
+        for source in ("x^2=y or x*y=1", "x^2=y or sin(y)=x"):
+            self.assertIsNone(self.renderer(source)._relation_union_plan)
+        r = self.renderer("y=x^2 or sin(y)=x")
+        plan = r._relation_union_plan
+        self.assertIsNone(plan.input_axis)
+        self.assertIs(
+            plan.alternatives[0].expression, r.formula.alternatives[0][0].right
+        )
+        self.assertIsNone(plan.alternatives[1])
+
+    def test_reversing_equality_preserves_masks_across_advances(self):
+        def render(source):
+            r = self.renderer(source)
+            for _ in range(512):
+                if r.complete:
+                    break
+                r.refine_budget(max_work_quanta=11, time_budget_seconds=1)
+            self.assertTrue(r.complete)
+            return r.snapshot().data
+
+        for first, reversed_order in (
+            ("y=sin(x)+0.1", "sin(x)+0.1=y"),
+            ("x=1/y", "1/y=x"),
+            ("y=x/x", "x/x=y"),
+            ("x=floor(y)", "floor(y)=x"),
+            ("y=sqrt(x)", "sqrt(x)=y"),
+            ("y=sin(x) or y=cos(x)", "sin(x)=y or cos(x)=y"),
+        ):
+            with self.subTest(source=reversed_order):
+                self.assertEqual(render(first), render(reversed_order))
+
+        # The unguarded curve has points, but none satisfy x < 0. A
+        # reversed equality must never publish the unguarded witnesses.
+        self.assertIn(Ternary.PRESENT, render("sqrt(x)=y"))
+        for source in ("y=sqrt(x);x<0", "sqrt(x)=y;x<0"):
+            self.assertNotIn(Ternary.PRESENT, render(source))
+
+
+@unittest.skipUnless(
+    os.environ.get("RELGRAPH_TEST_LIBRARY"), "explicit public kernel required"
+)
 class ExplicitUnionStripTests(unittest.TestCase):
     def renderer(self, source):
         return ProgressiveRenderer(
@@ -180,6 +300,8 @@ class ExplicitUnionStripTests(unittest.TestCase):
         for source, strips in (
             ("y=sin(x)+0.1 or y=cos(x)+0.1", 7),
             ("x=sin(y)+0.1 or x=cos(y)+0.1", 5),
+            ("sin(x)+0.1=y or y=cos(x)+0.1", 7),
+            ("sin(y)+0.1=x or cos(y)+0.1=x", 5),
             ("y=x;x<0 or y=-x;x>=0", 7),
         ):
             with self.subTest(source=source):
@@ -598,8 +720,10 @@ class ProductionRendererTests(unittest.TestCase):
     def test_bounded_production_snapshots_and_counters(self):
         data = capture(os.environ["RELGRAPH_TEST_LIBRARY"])
         digest = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+        # The four reversed equalities use the coordinate-first strip
+        # schedule at every budget, retaining their authored source hashes.
         self.assertEqual(
-            digest, "53c01d5bc2f4a15c80c78ebea35c8998f6e9206cdf12223c03c618c908d4e6db"
+            digest, "bd672df7575c28a02881c56e3dadca188d20ba59f5025db806117f9948065465"
         )
 
     def test_bounded_singleton_failure_does_not_repeat_on_same_box(self):

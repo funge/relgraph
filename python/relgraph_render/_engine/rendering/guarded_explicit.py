@@ -168,7 +168,9 @@ def _guarded_explicit_plan(
         if expression is None:
             expression = _explicit_row_expression(isolated, ops)
             axis = "y"
-        if expression is not None:
+        # Guarded sweeps visit each pixel. Keep their original left-coordinate
+        # anchors until they can skip outputs already settled by preview.
+        if expression is relation.right:
             plans.append(
                 _GuardedExplicitPlan(
                     axis, expression, tuple(r for r in relations if r is not relation)

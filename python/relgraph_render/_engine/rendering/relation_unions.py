@@ -78,6 +78,7 @@ def _relation_union_plan(
                 return None
             pending.append(child)
     plans: list[_GuardedExplicitPlan | None] = []
+    reversed_anchors: list[int] = []
     for alternative in formula.alternatives:
         # These admission helpers read only alternatives. All expression and
         # guard ASTs are ORIGINAL objects; no inherited phase metadata is used.
@@ -93,14 +94,20 @@ def _relation_union_plan(
         if expression is None:
             expression = _explicit_row_expression(isolated, ops)
             axis = "y"
+        if expression is alternative[0].left:
+            reversed_anchors.append(len(plans))
         plans.append(
             None if expression is None else _GuardedExplicitPlan(axis, expression, ())
         )
+    # Tupper §§4.3, 4.5: keep the input strip fixed across output pixels.
+    # Only extend admission when all alternatives can share strip order.
+    # Otherwise keep the original plans, including unsupported branches.
+    axes = {p.input_axis if p is not None else None for p in plans}
+    if len(axes) != 1:
+        for index in reversed_anchors:
+            plans[index] = None
     if not any(p is not None for p in plans):
         return None
-    # Tupper §§4.3, 4.5: keep the input strip fixed across output pixels.
-    # Mixed and unsupported alternatives retain the original row order.
-    axes = {p.input_axis if p is not None else None for p in plans}
     return _RelationUnionPlan(tuple(plans), axes.pop() if len(axes) == 1 else None)
 
 
