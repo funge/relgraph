@@ -7,11 +7,12 @@ import math
 import sys
 from ..evaluation.context import _ChartDomain, _EvalResult, _EvalSet, _IntervalOps
 from ..evaluation.comparisons import _compare_eval_sets
+from .geometry import _midpoint
 from .periodic_samples import (
     _PERIODIC_WITNESS_AXIS_SAMPLE_LIMIT,
     _phase_sample_segments,
 )
-from ..evaluation.functions.core import _eval_expr_set
+from ..evaluation.functions.core import _eval_expr, _eval_expr_set
 from ..formulas.model import (
     _PeriodicExtremumCandidate,
     _bounded_exact_axis_affine,
@@ -26,21 +27,21 @@ from ..intervals.core import (
 from ..intervals.kernel import _CInterval
 
 
-def _attained_affine_extrema(
+def _attained_strip_extrema(
     expression: ast.AST,
     axis: str,
     inward: _CInterval,
     ranges: tuple[_CInterval, ...],
     ops: _IntervalOps,
-) -> tuple[_CInterval, ...]:
-    """Tupper §§3.2.15, 4.3: certify extrema missed by binary samples."""
+) -> tuple[tuple[_CInterval, tuple[_CInterval, ...]], ...]:
+    """Group exact extrema by their common continuous attaining domain."""
     if not (
         isinstance(expression, ast.Call)
         and isinstance(expression.func, ast.Name)
         and expression.func.id in {"sin", "cos"}
         and len(expression.args) == 1
         and not expression.keywords
-        and inward.lo < inward.hi
+        and -math.inf < inward.lo < inward.hi < math.inf
         and any(r.lo <= -1 or r.hi >= 1 for r in ranges)
     ):
         return ()
@@ -53,7 +54,9 @@ def _attained_affine_extrema(
     else:
         exact = _bounded_exact_axis_affine(phase)
         if exact is None or exact[0] != axis:
-            return ()
+            return _continuous_segment_extrema(
+                phase, expression.func.id, axis, inward, ranges, ops
+            )
         scale = _fraction_interval(exact[1], ops)
         offset = _fraction_interval(exact[2], ops)
     if not all(
@@ -66,7 +69,7 @@ def _attained_affine_extrema(
     last = ops.add(ops.mul(ops.point(inward.hi), scale), offset)
     # The outer range is only a filter. A whole directed target bracket
     # strictly between the endpoint enclosures proves actual attainment.
-    return tuple(
+    extrema = tuple(
         ops.point(value)
         for value in (-1.0, 1.0)
         if any(r.lo <= value <= r.hi for r in ranges)
@@ -74,6 +77,55 @@ def _attained_affine_extrema(
             first, last, expression.func.id, value > 0, ops
         )
     )
+    return ((inward, extrema),) if extrema else ()
+
+
+def _continuous_segment_extrema(
+    phase: ast.AST,
+    name: str,
+    axis: str,
+    inward: _CInterval,
+    ranges: tuple[_CInterval, ...],
+    ops: _IntervalOps,
+) -> tuple[tuple[_CInterval, tuple[_CInterval, ...]], ...]:
+    # Tupper §§3.2.15, 4.2.6, 4.3. A pole can invalidate the whole strip
+    # while leaving one half usable. Never connect across a partial phase.
+    if ops.expression_dependency(phase) != axis:
+        return ()
+    zero = ops.point(0.0)
+
+    def cover(domain: _CInterval) -> _CInterval | None:
+        x, y = (domain, zero) if axis == "x" else (zero, domain)
+        result = _eval_expr(phase, x, y, ops)
+        if not (result.continuous and _bool_is_true(result.defined)):
+            return None
+        interval = result.interval
+        if not -math.inf < interval.lo <= interval.hi < math.inf:
+            return None
+        return interval
+
+    attained = []
+    mid = _midpoint(inward)
+    for lo, hi in ((inward.lo, mid), (mid, inward.hi)):
+        if not inward.lo <= lo < hi <= inward.hi:
+            continue
+        domain = ops.make(lo, hi)
+        if cover(domain) is None:
+            continue
+        first, last = cover(ops.point(lo)), cover(ops.point(hi))
+        if first is None or last is None:
+            continue
+        extrema = tuple(
+            ops.point(value)
+            for value in (-1.0, 1.0)
+            if any(r.lo <= value <= r.hi for r in ranges)
+            and _phase_pair_crosses_periodic_extremum(
+                first, last, name, value > 0, ops, one_period=True
+            )
+        )
+        if extrema:
+            attained.append((domain, extrema))
+    return tuple(attained)
 
 
 def _periodic_extremum_candidate_has_chart_solution(
@@ -298,27 +350,26 @@ def _phase_pair_crosses_periodic_extremum(
     name: str,
     want_max: bool,
     ops: _IntervalOps,
+    *,
+    one_period: bool = False,
 ) -> bool:
     parameters = _periodic_extremum_parameters(name, want_max)
     if parameters is None:
         return False
     phase_numerator, period_numerator, denominator = parameters
-    if first.hi < second.lo:
-        return _periodic_pi_target_between(
-            first.hi,
-            second.lo,
-            ops,
-            phase_numerator=phase_numerator,
-            period_numerator=period_numerator,
-            denominator=denominator,
-        )
     if second.hi < first.lo:
-        return _periodic_pi_target_between(
-            second.hi,
-            first.lo,
-            ops,
-            phase_numerator=phase_numerator,
-            period_numerator=period_numerator,
-            denominator=denominator,
-        )
-    return False
+        first, second = second, first
+    if not first.hi < second.lo:
+        return False
+    # A subinterval suffices for existence. Eight radians covers a period
+    # and avoids enumerating every turn near a pole. Rounding can only
+    # affect the search window: the directed bracket must fit strictly.
+    hi = min(second.lo, first.hi + 8.0) if one_period else second.lo
+    return _periodic_pi_target_between(
+        first.hi,
+        hi,
+        ops,
+        phase_numerator=phase_numerator,
+        period_numerator=period_numerator,
+        denominator=denominator,
+    )

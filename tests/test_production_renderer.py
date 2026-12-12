@@ -259,6 +259,54 @@ class ExplicitExtremumTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertNotEqual(self.render(source, bounds)[0], Ternary.PRESENT)
 
+    def test_partial_phase_uses_only_a_total_connected_piece(self):
+        # The upper half of [0, 1/n] covers phases [n, 2n].
+        # It attains both peaks and all intervening values. The pole
+        # invalidates any IVT argument on the whole closed strip.
+        for source in ("y=sin(1/x)", "x=cos(1/y)"):
+            for n in (32, 1024):
+                with self.subTest(source=source, n=n):
+                    d, v = (0, 1 / n), (-1.25, 1.25)
+                    row = source.startswith("x=")
+                    bounds = v + d if row else d + v
+                    width, height = (20, 1) if row else (1, 20)
+                    data = self.render(source, bounds, width, height)
+                    self.assertEqual(
+                        list(data),
+                        [Ternary.ABSENT] + [Ternary.PRESENT] * 18 + [Ternary.ABSENT],
+                    )
+
+    def test_phase_crossing_requires_totality_and_continuity(self):
+        # Endpoint signs straddle zero on one half, but zero is never
+        # reached. Even a forced outer range of [-1, 1] cannot prove a peak.
+        from relgraph_render._engine.proofs.periodic_extrema import (
+            _attained_strip_extrema,
+        )
+
+        for source, lo, hi in (
+            ("y=cos(floor(x)+0.5)", -0.25, 0.75),
+            ("y=cos(x-1/3+0/(x-1/3))", 0.25, 0.5),
+            ("y=cos(atan(1/x))", -0.25, 0.75),
+            ("y=cos(atan(tan(x)))", 1.5, 1.75),
+            ("y=sin(x*x)", 1.25, 1.2533),
+        ):
+            with self.subTest(source=source):
+                r = ProgressiveRenderer(
+                    source, width=1, height=1,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                self.assertIsNotNone(r._explicit_expression)
+                self.assertEqual(
+                    _attained_strip_extrema(
+                        r._explicit_expression, "x", r.ops.make(lo, hi),
+                        (r.ops.make(-1, 1),), r.ops,
+                    ),
+                    (),
+                )
+                self.assertNotEqual(
+                    self.render(source, (lo, hi, 1.0, 1.25))[0], Ternary.PRESENT
+                )
+
     def test_only_the_inward_strip_can_certify_the_contact(self):
         from relgraph_render._engine.rendering.explicit_columns import (
             _explicit_column_enclosures,
@@ -403,6 +451,37 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             source, width=16, height=16, library_path=os.environ["RELGRAPH_TEST_LIBRARY"]
         )
         self.assertIsNone(full._guarded_pixel_plan)
+
+    def test_guarded_partial_phase_replay_on_both_axes(self):
+        # The inward half [1/64, 1/32] attains every value in [-1, 1].
+        # No single binary sample proves all of these narrow rows.
+        for source in ("y=sin(1/x);x>0", "x=cos(1/y);y>0"):
+            with self.subTest(source=source):
+                row = source.startswith("x=")
+                d, v = (0, 1 / 32), (-1.125, 1.125)
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=v + d if row else d + v,
+                    width=18 if row else 1,
+                    height=1 if row else 18,
+                    max_subdivision_depth=0,
+                    preview=True,
+                    record_classification_boxes=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                for _ in range(64):
+                    if r.complete:
+                        break
+                    r.refine_budget(max_work_quanta=7, time_budget_seconds=1)
+                self.assertTrue(r.complete)
+                self.assertEqual(list(r.snapshot().data), [Ternary.PRESENT] * 18)
+                records = [
+                    item for item in r.recorded_classification_boxes()
+                    if item.proof_path == "guarded_explicit_present"
+                ]
+                self.assertTrue(records)
+                for item in records:
+                    self.assertEqual(r.classify_recorded_box(item), Ternary.PRESENT)
 
     def test_guarded_closed_edge_contact_and_replay_on_both_axes(self):
         for source, col, row in (
@@ -603,6 +682,15 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             ("y=sin(x);y<1", (1.5, 1.6), (1, 2), False),
             ("y=sin(x);x>0", (1.5, 1.57), (1, 2), False),
             ("y=sin(1/x);x>0", (-0.1, 0.1), (1, 2), False),
+            ("sin(1/x)=y;x>0", (0, 1 / 32), (1, 2), True),
+            ("x=cos(1/y);y<0", (-1 / 32, 0), (-2, -1), True),
+            ("y=sin(1/x);x>0", (0, 1 / 32), (-0.01, 0.01), True),
+            ("y=sin(1/x);x=0", (0, 1 / 32), (-0.01, 0.01), False),
+            ("y=sin(1/x);y>0", (0, 1 / 32), (-0.01, 0), False),
+            ("y=sin(1/x);x>0;y<1", (0, 1 / 32), (1, 2), False),
+            ("y=sin(x*x);x>0", (1.2, 1.28), (1, 2), True),
+            ("y=sin(exp(x));x>0", (0.4, 0.6), (1, 2), True),
+            ("y=cos(atan(1/x));x!=0", (-0.25, 0.75), (1, 2), False),
         ):
             with self.subTest(source=source):
                 r = self.renderer(source)

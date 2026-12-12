@@ -35,7 +35,7 @@ from relgraph_render._engine.intervals.kernel import _CBoolInterval, _CInterval
 from relgraph_render._engine.intervals.logic import Ternary
 from relgraph_render._engine.intervals.registry import _ELEMENTARY_UNARY_FUNCTIONS
 from relgraph_render._engine.proofs.geometry import _midpoint
-from relgraph_render._engine.proofs.periodic_extrema import _attained_affine_extrema
+from relgraph_render._engine.proofs.periodic_extrema import _attained_strip_extrema
 from relgraph_render._engine.rendering.explicit_columns import (
     _explicit_column_expression,
 )
@@ -66,6 +66,7 @@ class _GuardedExplicit:
     slices: tuple[_GuardedSlice, ...]
     connecting_input: _CInterval
     continuous_gap: _CInterval | None
+    peak_bands: tuple[_GuardedSlice, ...]
 
 
 def _guarded_explicit_resources(relations: tuple[_Relation, ...]) -> bool:
@@ -234,14 +235,19 @@ def _guarded_explicit_enclosures(
         return None
 
     gap = None
+    peak_bands = []
     if not ops.is_empty(inward_input):
         retain(outer, inward_input)
-        # The extremum occurs somewhere in the inward strip. Its guards
-        # must hold throughout that strip at this specific attained value.
-        for value in _attained_affine_extrema(
+        # The guards must hold throughout the attaining segment at this
+        # value. Keep distinct segments even when they hit the same peak.
+        peaks = []
+        for domain, extrema in _attained_strip_extrema(
             plan.expression, plan.input_axis, inward_input, ranges, ops
         ):
-            slices.append(_GuardedSlice(inward_input, value))
+            slices.extend(_GuardedSlice(domain, v) for v in extrema)
+            peaks.extend(extrema)
+            if len(extrema) == 2:
+                peak_bands.append(_GuardedSlice(domain, ops.make(-1.0, 1.0)))
         points = []
         for point in dict.fromkeys(
             (inward_input.lo, _midpoint(inward_input), inward_input.hi)
@@ -263,7 +269,14 @@ def _guarded_explicit_enclosures(
             lo, hi = min(p.hi for p in points), max(p.lo for p in points)
             if math.isfinite(lo) and math.isfinite(hi) and lo <= hi:
                 gap = ops.make(lo, hi)
-    return _GuardedExplicit(ranges, tuple(slices), inward_input, gap)
+            if peaks and not peak_bands:
+                # Whole-strip continuity also connects a single peak to
+                # samples. Keep the narrower gap for output-dependent guards.
+                low = min(lo, *(p.hi for p in peaks))
+                high = max(hi, *(p.lo for p in peaks))
+                if low <= high and (low < lo or high > hi):
+                    peak_bands.append(_GuardedSlice(inward_input, ops.make(low, high)))
+    return _GuardedExplicit(ranges, tuple(slices), inward_input, gap, tuple(peak_bands))
 
 
 def _guard_truth(
@@ -458,6 +471,11 @@ def _guarded_explicit_state(
     if gap is not None:
         lo, hi = max(gap.lo, inward_output.lo), min(gap.hi, inward_output.hi)
         if lo <= hi and all_guards(certificate.connecting_input, ops.make(lo, hi)):
+            return Ternary.PRESENT
+    for band in certificate.peak_bands:
+        lo = max(band.output.lo, inward_output.lo)
+        hi = min(band.output.hi, inward_output.hi)
+        if lo <= hi and all_guards(band.input, ops.make(lo, hi)):
             return Ternary.PRESENT
     # Tupper 4.4.4: discard only inputs excluded by the equation. Every
     # remaining branch must contradict a guard on the full outer box.

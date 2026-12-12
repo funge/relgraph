@@ -11,7 +11,7 @@ from relgraph_render._engine.evaluation.context import _IntervalOps
 from relgraph_render._engine.intervals.core import _bool_is_true
 from relgraph_render._engine.evaluation.functions.core import _eval_expr_set
 from relgraph_render._engine.proofs import geometry as _geometry
-from relgraph_render._engine.proofs.periodic_extrema import _attained_affine_extrema
+from relgraph_render._engine.proofs.periodic_extrema import _attained_strip_extrema
 import ast
 from dataclasses import dataclass
 import math
@@ -68,6 +68,15 @@ def _explicit_row_enclosures(
             )
             if enclosure is not None:
                 points.append(enclosure)
+        for _, extrema in _attained_strip_extrema(
+            expression, "y", witness_y, ranges, ops
+        ):
+            slices.extend(extrema)
+            points.extend(extrema)
+            if len(extrema) == 2:
+                # Both signs attained on ONE continuous segment suffice
+                # even when the rest of this strip contains a pole.
+                gap = ops.make(-1.0, 1.0)
         connected = value
         if not (connected.continuous and _bool_is_true(connected.defined)) and (
             witness_y.lo != y.lo or witness_y.hi != y.hi
@@ -78,9 +87,6 @@ def _explicit_row_enclosures(
             and _bool_is_true(connected.defined)
             and len(points) >= 2
         ):
-            extrema = _attained_affine_extrema(expression, "y", witness_y, ranges, ops)
-            slices.extend(extrema)
-            points.extend(extrema)
             # Continuity must hold on the ENTIRE connecting hull. Endpoint
             # enclosures guarantee only [low.hi, high.lo], never their outer
             # hull. The samples attaining these extrema may include the middle
