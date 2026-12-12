@@ -77,6 +77,33 @@ from ..intervals.kernel import (
 )
 
 
+_ExclusionBox = tuple[float, float, float, float]
+_MAX_EXCLUSIONS_PER_BRANCH = 8
+
+
+class _AlternativeExclusions:
+    """Tupper §4.6: a whole-branch exclusion survives box restriction."""
+
+    def __init__(self, formula: _Formula, ops: _IntervalOps) -> None:
+        self.formula = formula
+        self.ops = ops
+        # Preview visits coarse boxes first. Retain a bounded prefix per
+        # original branch, independent of raster size and refinement depth.
+        self._boxes: list[list[_ExclusionBox]] = [[] for _ in formula.alternatives]
+
+    def excludes(self, index: int, box: _ExclusionBox) -> bool:
+        x0, x1, y0, y1 = box
+        for left, right, bottom, top in self._boxes[index]:
+            if left <= x0 and x1 <= right and bottom <= y0 and y1 <= top:
+                return True
+        return False
+
+    def remember(self, index: int, box: _ExclusionBox) -> None:
+        boxes = self._boxes[index]
+        if len(boxes) < _MAX_EXCLUSIONS_PER_BRANCH:
+            boxes.append(box)
+
+
 def _formula_relation(
     self: _Formula,
     x: _CInterval,
@@ -91,6 +118,7 @@ def _formula_relation(
     defer_optional_pieces: bool = False,
     defer_shared_floor_cases: bool = False,
     live_phase_alternatives: int | None = None,
+    exclusions: _AlternativeExclusions | None = None,
 ) -> _CBoolInterval:
     result = _BOOL_FALSE
     alternatives = self.alternatives
@@ -105,22 +133,46 @@ def _formula_relation(
             for i, alternative in enumerate(alternatives)
             if live_phase_alternatives & (1 << i)
         )
-    for alternative in alternatives:
-        result = _bool_or(
-            result,
-            _alternative_relation(
-                alternative,
-                x,
-                y,
-                ops,
-                allow_periodic_absence=allow_periodic_absence,
-                allow_deep_periodic_absence=allow_deep_periodic_absence,
-                allow_mod_phase_section_absence=allow_mod_phase_section_absence,
-                section_samples=section_samples,
-                preview=preview,
-                defer_optional_pieces=defer_optional_pieces,
-            ),
+    # A contained witness query may be narrower than its pixel. Always
+    # key the proof by the actual evaluated bounds, never the pixel owner.
+    box = None
+    if (
+        exclusions is not None
+        and exclusions.formula is self
+        and exclusions.ops is ops
+        and live_phase_alternatives is None
+        and not self.shared_floor_sites
+        and -math.inf < x.lo <= x.hi < math.inf
+        and -math.inf < y.lo <= y.hi < math.inf
+    ):
+        box = (x.lo, x.hi, y.lo, y.hi)
+    for index, alternative in enumerate(alternatives):
+        if (
+            exclusions is not None
+            and box is not None
+            and exclusions.excludes(index, box)
+        ):
+            continue
+        branch = _alternative_relation(
+            alternative,
+            x,
+            y,
+            ops,
+            allow_periodic_absence=allow_periodic_absence,
+            allow_deep_periodic_absence=allow_deep_periodic_absence,
+            allow_mod_phase_section_absence=allow_mod_phase_section_absence,
+            section_samples=section_samples,
+            preview=preview,
+            defer_optional_pieces=defer_optional_pieces,
         )
+        if (
+            exclusions is not None
+            and box is not None
+            and preview
+            and _bool_is_false(branch)
+        ):
+            exclusions.remember(index, box)
+        result = _bool_or(result, branch)
         if _bool_is_true(result):
             return _BOOL_TRUE
     if (

@@ -9,6 +9,7 @@ import os
 import unittest
 from fractions import Fraction
 from unittest.mock import patch
+from relgraph_render._engine.proofs import core
 from relgraph_render._engine.rendering import relation_unions
 from relgraph_render.renderer import ProgressiveRenderer
 from relgraph_render.logic import Ternary
@@ -255,6 +256,144 @@ class ExplicitUnionStripTests(unittest.TestCase):
                 records = renderer.recorded_classification_boxes()
                 self.assertEqual([r.screen_x0 for r in records], list(range(7)))
                 self.assertEqual(len({r.screen_y0 for r in records}), 1)
+
+
+@unittest.skipUnless(
+    os.environ.get("RELGRAPH_TEST_LIBRARY"), "explicit public kernel required"
+)
+class AlternativeExclusionTests(unittest.TestCase):
+    circles = "x*x+y*y=1 or x*x+y*y=4"
+
+    def renderer(self, source=circles, *, preview=True, **kwargs):
+        return ProgressiveRenderer(
+            source,
+            bounds=(-2, 2, -2, 2),
+            width=32,
+            height=32,
+            preview=preview,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+            **kwargs,
+        )
+
+    def test_only_complete_exclusions_transfer_on_contained_geometry(self):
+        r = self.renderer()
+        cache = r._alternative_exclusions
+        self.assertIsNotNone(cache)
+
+        def query(x, y, **kwargs):
+            return core._formula_relation(
+                r.formula,
+                r.ops.make(*x),
+                r.ops.make(*y),
+                r.ops,
+                exclusions=cache,
+                **kwargs,
+            )
+
+        self.assertTrue(
+            core._bool_is_false(query((-0.5, 0.5), (-0.5, 0.5), preview=True))
+        )
+        with patch.object(core, "_alternative_relation", side_effect=AssertionError):
+            self.assertTrue(core._bool_is_false(query((0, 0.5), (-0.5, 0))))
+        # An outer box widened in either coordinate can contain a witness.
+        self.assertFalse(core._bool_is_false(query((0, 1), (0, 0))))
+        self.assertFalse(core._bool_is_false(query((0, 0), (-1, 0))))
+        # Only the second branch is excluded here. A MAYBE must stay live.
+        result = query((0.75, 1.25), (0, 0), preview=True)
+        self.assertEqual((result.lo, result.hi), (False, True))
+        self.assertTrue(core._bool_is_true(query((1, 1), (0, 0))))
+
+    def test_partial_domain_and_disjoint_guards_preserve_live_witnesses(self):
+        r = self.renderer("1/x>1;x>0 or x*x+y*y=1;x<0")
+        cache = r._alternative_exclusions
+        self.assertIsNotNone(cache)
+
+        def relation(lo, hi):
+            return core._formula_relation(
+                r.formula,
+                r.ops.make(lo, hi),
+                r.ops.point(0),
+                r.ops,
+                preview=True,
+                exclusions=cache,
+            )
+
+        # A pole and a false first guard do not exclude a nearby positive
+        # witness. A false second guard cannot exclude the negative one.
+        self.assertTrue(core._bool_is_false(relation(-0.5, -0.25)))
+        self.assertFalse(core._bool_is_false(relation(-1, 0.5)))
+        self.assertTrue(core._bool_is_true(relation(0.25, 0.25)))
+        self.assertTrue(core._bool_is_true(relation(-1, -1)))
+        self.assertTrue(core._bool_is_false(relation(0, 0)))
+
+    def test_stale_context_and_phase_indices_cannot_borrow_an_exclusion(self):
+        r = self.renderer()
+        other = self.renderer("x*x+y*y=0 or x*x+y*y=2")
+        zero = r.ops.point(0)
+        cache = r._alternative_exclusions
+        core._formula_relation(
+            r.formula, zero, zero, r.ops, preview=True, exclusions=cache
+        )
+        self.assertTrue(
+            core._bool_is_true(
+                core._formula_relation(
+                    other.formula, zero, zero, r.ops, preview=True, exclusions=cache
+                )
+            )
+        )
+        for ops, mask in ((other.ops, None), (r.ops, 2)):
+            with patch.object(
+                core, "_alternative_relation", wraps=core._alternative_relation
+            ) as calls:
+                core._formula_relation(
+                    r.formula,
+                    zero,
+                    zero,
+                    ops,
+                    live_phase_alternatives=mask,
+                    exclusions=cache,
+                )
+                self.assertTrue(calls.called)
+
+    def test_bounded_admission_and_storage(self):
+        for r in (
+            self.renderer(preview=False),
+            self.renderer(record_classification_boxes=True),
+            self.renderer(undefined_point_mode="removable_limits"),
+            self.renderer("floor(x)+y=1 or floor(x)-y=2"),
+            self.renderer("y=sin(x) or y=cos(x)"),
+            self.renderer(" or ".join(f"x*x+y*y={i}" for i in range(9))),
+        ):
+            self.assertIsNone(r._alternative_exclusions)
+        r = self.renderer()
+        cache = r._alternative_exclusions
+        for i in range(12):
+            p = r.ops.point(i / 128)
+            core._formula_relation(
+                r.formula, p, p, r.ops, preview=True, exclusions=cache
+            )
+        self.assertEqual([len(boxes) for boxes in cache._boxes], [8, 8])
+
+    def test_interactive_path_avoids_retests_with_identical_circle_masks(self):
+        def render(reuse):
+            r = self.renderer("(x+1)^2+y^2=0.29 or (x-1)^2+y^2=0.29")
+            if not reuse:
+                r._alternative_exclusions = None
+            with patch.object(
+                core, "_alternative_relation", wraps=core._alternative_relation
+            ) as calls:
+                for _ in range(256):
+                    if r.complete:
+                        break
+                    r.refine_budget(max_work_quanta=7, time_budget_seconds=1)
+                self.assertTrue(r.complete)
+                self.assertNotIn(Ternary.UNDECIDED, r.snapshot().data)
+                return r.snapshot().data, calls.call_count
+
+        baseline, before = render(False)
+        actual, after = render(True)
+        self.assertEqual(actual, baseline)
+        self.assertLess(after, before)
 
 
 class ProductionRendererTests(unittest.TestCase):

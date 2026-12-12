@@ -471,6 +471,17 @@ class ProgressiveRenderer:
         )
         self._relation_union_pending = self._relation_union_plan is not None
         self._relation_union: _RelationUnionCache | None = None
+        self._alternative_exclusions = (
+            _proofs._AlternativeExclusions(self.formula, self.ops)
+            if preview
+            and not record_classification_boxes
+            and undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
+            and self._trig_phase_proof is None
+            and self._relation_union_plan is None
+            and not self.formula.shared_floor_sites
+            and 2 <= len(self.formula.alternatives) <= 8
+            else None
+        )
         removable_limit_points = (
             _recognized_isolated_removable_limit_points(self.formula, self.ops)
             if undefined_point_mode == UNDEFINED_POINT_MODE_REMOVABLE_LIMITS
@@ -1225,7 +1236,8 @@ class ProgressiveRenderer:
                         state = phase_state
                     else:
                         relation = _proofs._formula_relation(
-                            self.formula, x, y, self.ops, preview=True
+                            self.formula, x, y, self.ops, preview=True,
+                            exclusions=self._alternative_exclusions,
                         )
                         if _bool_is_false(relation):
                             state = Ternary.ABSENT
@@ -4165,7 +4177,10 @@ class ProgressiveRenderer:
             )
             self._record_classification(state)
             return state, f"negative_base_exponential_{state.name.lower()}"
-        relation = _proofs._formula_relation(self.formula, x, y, self.ops, preview=True)
+        relation = _proofs._formula_relation(
+            self.formula, x, y, self.ops, preview=True,
+            exclusions=self._alternative_exclusions,
+        )
         if _bool_is_false(relation):
             self._direct_absent_classifications += 1
             return Ternary.ABSENT, "relation_absent"
@@ -4177,6 +4192,7 @@ class ProgressiveRenderer:
                     proof_y,
                     self.ops,
                     preview=True,
+                    exclusions=self._alternative_exclusions,
                 )
             ):
                 self._direct_present_classifications += 1
@@ -4325,7 +4341,8 @@ class ProgressiveRenderer:
                 state = None  # The ordinary rich classifier is the fallback.
             if whole_cover_preview:
                 relation = _proofs._formula_relation(
-                    self.formula, x, y, self.ops, preview=True
+                    self.formula, x, y, self.ops, preview=True,
+                    exclusions=self._alternative_exclusions,
                 )
                 state = (
                     Ternary.ABSENT
@@ -4440,6 +4457,7 @@ class ProgressiveRenderer:
                     allow_deep_periodic_absence=False,
                     allow_mod_phase_section_absence=False,
                     live_phase_alternatives=live_phase_alternatives,
+                    exclusions=self._alternative_exclusions,
                 )
                 self._record_phase_elapsed(
                     "direct_relation_eval",
@@ -4496,6 +4514,7 @@ class ProgressiveRenderer:
                 defer_optional_pieces=defer_optional_pieces,
                 defer_shared_floor_cases=defer_shared_floor_cases,
                 live_phase_alternatives=live_phase_alternatives,
+                exclusions=self._alternative_exclusions,
             )
             self._record_phase_elapsed("relation_eval", perf_counter() - relation_start)
             direct_state = _cells.interval_cell_state(relation, has_witness=has_witness)
@@ -4544,6 +4563,7 @@ class ProgressiveRenderer:
                     allow_periodic_absence=True,
                     allow_deep_periodic_absence=True,
                     section_samples=section_samples,
+                    exclusions=self._alternative_exclusions,
                 )
                 self._record_phase_elapsed(
                     "proof_relation_eval", perf_counter() - relation_start
