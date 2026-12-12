@@ -284,6 +284,7 @@ class _CheapRegionWork:
     region: _Region
     pixels: list[tuple[_Region, Ternary, int | None]]
     stage: _CheapRegionStage = _CheapRegionStage.PIXELS
+    guarded_strips: dict[int, _GuardedExplicit] | None = None
 
     @property
     def fallback_pending(self) -> bool:
@@ -464,7 +465,7 @@ class ProgressiveRenderer:
             else None
         )
         # Reversed guards keep the generic region and joint polygon proofs.
-        # Use their explicit certificate only for an inconclusive pixel.
+        # Reuse their one-axis bounds on small tiles and individual pixels.
         self._guarded_pixel_plan = (
             guarded if guarded is not None and guarded.reversed_anchor else None
         )
@@ -956,8 +957,12 @@ class ProgressiveRenderer:
             return _relation_union_state(
                 plan, _relation_union_cache(plan), x, y, witness_x, witness_y, self.ops
             )
-        if record.source == "guarded_explicit":
-            plan = self._guarded_explicit_plan
+        if record.source in ("guarded_explicit", "guarded_tile_pixel"):
+            plan = (
+                self._guarded_pixel_plan
+                if record.source == "guarded_tile_pixel"
+                else self._guarded_explicit_plan
+            )
             if plan is None or witness_x is None or witness_y is None:
                 return Ternary.UNDECIDED
             if not (
@@ -1417,7 +1422,16 @@ class ProgressiveRenderer:
                 depth=pixel.depth,
             )
         marker = self._classification_record_marker()
-        state = self._classify_cheap_pixel(pixel, context, source="cheap_region_pixel")
+        plan = self._guarded_pixel_plan
+        if plan is not None and work.stage == _CheapRegionStage.EARLY_PIXELS:
+            # Tupper §4.3: each input column (row) has identical outer and
+            # inward edges throughout this owner. Never share pixel decisions.
+            index = col if plan.input_axis == "x" else row
+            state = self._classify_cheap_pixel(
+                pixel, context, source="guarded_tile_pixel", guarded_tile=(work, index)
+            )
+        else:
+            state = self._classify_cheap_pixel(pixel, context, source="cheap_region_pixel")
         if state == Ternary.UNDECIDED:
             work.stage = (
                 _CheapRegionStage.RICH_REGION
@@ -1527,11 +1541,15 @@ class ProgressiveRenderer:
             for index in (row * self.width + col,)
         )
 
+    def _early_scan_area(self, region: _Region) -> bool:
+        area = (region.x1 - region.x0) * (region.y1 - region.y0)
+        return 1 < area <= 16 if self._guarded_pixel_plan is not None else area == 16
+
     def _early_cheap_region_candidate(self, region: _Region) -> bool:
         # Shared bounded, read-only eligibility for the queue peek and transfer.
         return (
             self._interactive
-            and (region.x1 - region.x0) * (region.y1 - region.y0) == 16
+            and self._early_scan_area(region)
             and self._formula_dependency == "xy"
             and not self._pixel_job_regions
             and self._inflight_pixel_job is None
@@ -1543,7 +1561,10 @@ class ProgressiveRenderer:
             and self.formula.dense_rational_state is None
             and self.formula.negative_constant_base_exponential() is None
             and not self.formula.is_x_power_x_relation()
-            and self.formula.supports_early_subpixel_sample_solution()
+            and (
+                self._guarded_pixel_plan is not None
+                or self.formula.supports_early_subpixel_sample_solution()
+            )
             and self._cheap_region_locally_available(region)
         )
 
@@ -1570,8 +1591,7 @@ class ProgressiveRenderer:
         work = self._pending_polygon
         if (
             not isinstance(work, _CheapRegionWork)
-            or (work.region.x1 - work.region.x0) * (work.region.y1 - work.region.y0)
-            != 16
+            or not self._early_scan_area(work.region)
             or work.stage
             not in (
                 _CheapRegionStage.PREFLIGHT,
@@ -4175,6 +4195,7 @@ class ProgressiveRenderer:
         context: _ClassificationTraceContext | None,
         *,
         source: str = "cheap_pixel",
+        guarded_tile: tuple[_CheapRegionWork, int] | None = None,
     ) -> Ternary:
         x, y = self._region_intervals(region)
         wx, wy = self._region_witness_intervals(region)
@@ -4186,6 +4207,7 @@ class ProgressiveRenderer:
             witness_y=wy,
             allow_mod_phase_section_absence=False,
             cheap_only=True,
+            guarded_tile=guarded_tile,
             profile_source=source,
             trace_context=context,
         )
@@ -4313,6 +4335,7 @@ class ProgressiveRenderer:
         defer_shared_floor_cases: bool = False,
         trace_context: _ClassificationTraceContext | None = None,
         phase_region_attempt: _PhaseRegionAttempt | None = None,
+        guarded_tile: tuple[_CheapRegionWork, int] | None = None,
         pixel_job_index: int | None = None,
     ) -> Ternary:
         start = perf_counter()
@@ -4399,6 +4422,27 @@ class ProgressiveRenderer:
                 )
                 self._record_classification(state)
                 proof_path = f"whole_cover_preview_{state.name.lower()}"
+                return state
+            if guarded_tile is not None:
+                work, index = guarded_tile
+                plan = self._guarded_pixel_plan
+                assert plan is not None and cheap_only and allow_existence_proof
+                if work.guarded_strips is None:
+                    work.guarded_strips = {}
+                certificate = work.guarded_strips.get(index)
+                if certificate is None:
+                    domain, inward = (
+                        (x, proof_x) if plan.input_axis == "x" else (y, proof_y)
+                    )
+                    certificate = _guarded_explicit_enclosures(
+                        plan, domain, inward, self.ops
+                    )
+                    work.guarded_strips[index] = certificate
+                state = _guarded_explicit_state(
+                    plan, certificate, x, y, proof_x, proof_y, self.ops
+                )
+                self._record_classification(state)
+                proof_path = f"guarded_explicit_{state.name.lower()}"
                 return state
             if cheap_only:
                 state, proof_path = self._cheap_box_state(

@@ -519,6 +519,87 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
         )
         self.assertEqual(r.snapshot().data[0], Ternary.UNDECIDED)
 
+    def test_guarded_tiles_share_only_the_input_strip_and_publish_atomically(self):
+        from relgraph_render import renderer as driver
+
+        # Every input strip spans a full period away from zero. Only the
+        # middle two output cells intersect [-1, 1], on either axis.
+        d, v = (0, 1 / 128), (-2.25, 2.25)
+        for source, bounds, w, h, expected in (
+            ("sin(1/x)=y;x>0", d + v, 3, 4, [0] * 3 + [1] * 6 + [0] * 3),
+            ("cos(1/y)=x;y>0", v + d, 4, 3, [0, 1, 1, 0] * 3),
+            # The strict guard excludes x=0, even at the shared origin.
+            ("x*x=y;x>0", (-2, 2, -2, 2), 4, 4, [0] * 8 + [0, 0, 1, 1] * 2),
+        ):
+            with self.subTest(source=source):
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=bounds,
+                    width=w,
+                    height=h,
+                    preview=True,
+                    max_subdivision_depth=0,
+                    record_classification_boxes=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                r.request_refinement()
+                with patch.object(
+                    driver,
+                    "_guarded_explicit_enclosures",
+                    wraps=driver._guarded_explicit_enclosures,
+                ) as build:
+                    for _ in range(2 + w * h):
+                        self.assertEqual(
+                            r.snapshot().data, bytes([Ternary.UNDECIDED]) * (w * h)
+                        )
+                        r.refine_budget(max_work_quanta=1, time_budget_seconds=1)
+                    self.assertEqual(build.call_count, min(w, h))
+                self.assertEqual(r.snapshot().data, bytes(expected))
+                pixels = [
+                    item
+                    for item in r.recorded_classification_boxes()
+                    if item.source == "guarded_tile_pixel"
+                ]
+                self.assertEqual([item.state for item in pixels], expected)
+                self.assertEqual([r.classify_recorded_box(p) for p in pixels], expected)
+
+    def test_guarded_tile_retry_and_miss_keep_the_whole_joint_owner(self):
+        from relgraph_render import renderer as driver
+
+        # The only allowed input is undefined. A partial cover cannot paint
+        # or crop the original region before the joint proofs run.
+        r = ProgressiveRenderer(
+            "sin(1/x)=y;x=0",
+            bounds=(-2, 2, -2, 2),
+            width=4,
+            height=4,
+            preview=True,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        r.request_refinement()
+        (owner,) = r._pending_regions
+        for _ in range(3):
+            r.refine_budget(max_work_quanta=1, time_budget_seconds=1)
+        work = r._pending_polygon
+        self.assertIs(work.region, owner)
+        self.assertEqual(len(work.pixels), 1)
+        with patch.object(
+            driver, "_guarded_explicit_enclosures", side_effect=InterruptedError
+        ):
+            with self.assertRaises(InterruptedError):
+                r.refine_budget(max_work_quanta=1, time_budget_seconds=1)
+        self.assertIs(r._pending_polygon, work)
+        self.assertEqual(len(work.pixels), 1)
+        for stage in (
+            driver._CheapRegionStage.RICH_REGION,
+            driver._CheapRegionStage.POLYGON,
+        ):
+            r.refine_budget(max_work_quanta=1, time_budget_seconds=1)
+            self.assertIs(r._pending_polygon, work)
+            self.assertIs(work.region, owner)
+            self.assertEqual(work.stage, stage)
+            self.assertEqual(r.snapshot().data, bytes([Ternary.UNDECIDED]) * 16)
+
     def test_guarded_partial_phase_replay_on_both_axes(self):
         # The inward half [1/64, 1/32] attains every value in [-1, 1].
         # No single binary sample proves all of these narrow rows.
