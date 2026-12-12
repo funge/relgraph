@@ -408,6 +408,109 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
 @unittest.skipUnless(
     os.environ.get("RELGRAPH_TEST_LIBRARY"), "explicit public kernel required"
 )
+class GuardedStripTests(unittest.TestCase):
+    def test_skip_stops_at_unknown_and_drops_anchor_after_settled_tail(self):
+        from relgraph_render import renderer as driver
+        from relgraph_render.traversal import _Region
+
+        for column in (True, False):
+            source = "y=x+0.25;x>=0" if column else "x=y+0.25;y>=0"
+            width, height = (2, 260) if column else (260, 2)
+            with self.subTest(source=source):
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=(0, width, 0, height),
+                    width=width,
+                    height=height,
+                    preview=True,
+                    record_classification_boxes=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                # The first input strip reaches outputs [0.25, 1.25].
+                # Its first cell is proved, the second still needs a witness.
+                r._paint(_Region(0, 1, 0, 1), Ternary.PRESENT)
+                tail = _Region(0, 1, 2, 260) if column else _Region(2, 260, 0, 1)
+                r._paint(tail, Ternary.ABSENT, clearance_source="preview")
+                r.request_refinement()
+                initial = list(r._pending_regions)
+                r.refine_budget(max_work_quanta=0)
+                self.assertEqual(list(r._pending_regions), initial)
+                self.assertFalse(r._interactive_region_quantum())
+                owner = list(r._pending_regions)
+                with patch.object(
+                    driver, "_guarded_explicit_state", side_effect=RuntimeError
+                ):
+                    with self.assertRaises(RuntimeError):
+                        r._interactive_region_quantum()
+                self.assertEqual(list(r._pending_regions), owner)
+                self.assertEqual(len(r.recorded_classification_boxes()), 0)
+                self.assertTrue(r._interactive_region_quantum())
+                anchor = r._guarded_explicit
+                self.assertIsNotNone(anchor)
+                self.assertFalse(r._interactive_region_quantum())
+                self.assertIs(r._guarded_explicit, anchor)
+                region = r._pending_regions[0]
+                self.assertEqual(region.y0 if column else region.x0, 258)
+                self.assertFalse(r._interactive_region_quantum())
+                self.assertIsNone(r._guarded_explicit)
+                # The second strip starts at 1.25. Reusing the previous
+                # anchor here would falsely prove a solution below 1.
+                self.assertTrue(r._interactive_region_quantum())
+                data = r.snapshot().data
+                self.assertEqual(data[width if column else 1], Ternary.PRESENT)
+                self.assertEqual(data[1 if column else width], Ternary.ABSENT)
+                records = r.recorded_classification_boxes()
+                self.assertEqual(len(records), 2)
+                for record in records:
+                    self.assertEqual(r.classify_recorded_box(record), record.state)
+
+    def test_interactive_preview_skips_proved_cells_without_losing_pole(self):
+        for source in ("y=1/x;x!=0", "x=1/y;y!=0"):
+            with self.subTest(source=source):
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=(-2, 2, -2, 2),
+                    width=32,
+                    height=32,
+                    preview=True,
+                    record_classification_boxes=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                for _ in range(256):
+                    if r._render_phase != "preview":
+                        break
+                    r.refine_budget(max_work_quanta=31, time_budget_seconds=1)
+                before = r.snapshot().data
+                unknown = before.count(Ternary.UNDECIDED)
+                self.assertGreater(unknown, 0)
+                self.assertLess(unknown, len(before))
+                r.request_refinement()
+                for _ in range(len(before)):
+                    if not r._guarded_explicit_pending:
+                        break
+                    r._interactive_region_quantum()
+                self.assertFalse(r._guarded_explicit_pending)
+                self.assertIsNone(r._guarded_explicit)
+                records = [
+                    item
+                    for item in r.recorded_classification_boxes()
+                    if item.source == "guarded_explicit"
+                ]
+                self.assertEqual(len(records), unknown)
+                # Both forms are exactly xy=1. The extrema of xy on
+                # each closed dyadic pixel are attained at its corners.
+                for i, state in enumerate(r.snapshot().data):
+                    y, x = divmod(i, 32)
+                    products = [
+                        a * b for a in (x - 16, x - 15) for b in (y - 16, y - 15)
+                    ]
+                    present = min(products) <= 64 <= max(products)
+                    self.assertEqual(
+                        state, Ternary.PRESENT if present else Ternary.ABSENT
+                    )
+
+
+@unittest.skipUnless(os.environ.get("RELGRAPH_TEST_LIBRARY"), "native kernel required")
 class ExplicitUnionStripTests(unittest.TestCase):
     def renderer(self, source):
         return ProgressiveRenderer(

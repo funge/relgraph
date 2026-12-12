@@ -108,6 +108,7 @@ from relgraph_render._engine.rendering.relation_unions import (
 )
 from relgraph_render._engine.rendering.guarded_explicit import (
     _GuardedExplicit,
+    _GuardedExplicitPlan,
     _guarded_explicit_plan,
     _guarded_explicit_enclosures,
     _guarded_explicit_state,
@@ -2330,6 +2331,14 @@ class ProgressiveRenderer:
     def _consume_explicit_prefix(
         self, region: _Region, tile: _Region, *, column_first: bool
     ) -> None:
+        # A guarded anchor belongs to one input strip. A skipped tail ends
+        # its lifetime just as surely as a classified final pixel.
+        if self._guarded_explicit is not None:
+            strip_complete = (
+                region.y1 == tile.y1 if column_first else region.x1 == tile.x1
+            )
+            if strip_complete:
+                self._guarded_explicit = None
         # Queue the rest of the current input strip before subsequent strips.
         self._pending_regions.popleft()
         if column_first:
@@ -2351,31 +2360,36 @@ class ProgressiveRenderer:
                     _Region(tile.x1, region.x1, tile.y0, tile.y1)
                 )
 
+    def _skip_settled_explicit_prefix(
+        self, region: _Region, *, column_first: bool
+    ) -> bool:
+        # P §§7–9: only unresolved cells need refinement. Retire a bounded
+        # run of preview proofs within this strip without charging a proof.
+        if not self._interactive:
+            return False
+        start = region.y0 * self.width + region.x0
+        if self._data[start] == Ternary.UNDECIDED:
+            return False
+        stride = self.width if column_first else 1
+        length = region.y1 - region.y0 if column_first else region.x1 - region.x0
+        prefix = self._data[start : start + min(length, 256) * stride : stride]
+        unknown = prefix.find(Ternary.UNDECIDED)
+        count = len(prefix) if unknown < 0 else unknown
+        x, y = region.x0, region.y0
+        known = _Region(
+            x, x + (1 if column_first else count),
+            y, y + (count if column_first else 1),
+        )
+        self._consume_explicit_prefix(region, known, column_first=column_first)
+        return True
+
     def _refine_relation_union_region(self) -> None:
         plan = self._relation_union_plan
         assert plan is not None
         region = self._pending_regions[0]
-        column_first = plan.input_axis == "x"
-        start = region.y0 * self.width + region.x0
-        if (
-            self._interactive
-            and plan.input_axis is not None
-            and self._data[start] != Ternary.UNDECIDED
+        if plan.input_axis is None or not self._skip_settled_explicit_prefix(
+            region, column_first=plan.input_axis == "x"
         ):
-            # P §§8–9: refine only unresolved pixels. Retire a bounded run
-            # already proved by preview, without charging another proof.
-            stride = self.width if column_first else 1
-            length = region.y1 - region.y0 if column_first else region.x1 - region.x0
-            prefix = self._data[start : start + min(length, 256) * stride : stride]
-            unknown = prefix.find(Ternary.UNDECIDED)
-            count = len(prefix) if unknown < 0 else unknown
-            x, y = region.x0, region.y0
-            known = _Region(
-                x, x + (1 if column_first else count),
-                y, y + (count if column_first else 1),
-            )
-            self._consume_explicit_prefix(region, known, column_first=column_first)
-        else:
             self._classify_relation_union_pixel(plan, region)
         if not self._pending_regions:
             self._relation_union_pending = False
@@ -2457,6 +2471,17 @@ class ProgressiveRenderer:
         plan = self._guarded_explicit_plan
         assert plan is not None
         region = self._pending_regions[0]
+        if not self._skip_settled_explicit_prefix(
+            region, column_first=plan.input_axis == "x"
+        ):
+            self._classify_guarded_explicit_pixel(plan, region)
+        if not self._pending_regions:
+            self._guarded_explicit_pending = False
+            self._passes += 1
+
+    def _classify_guarded_explicit_pixel(
+        self, plan: _GuardedExplicitPlan, region: _Region
+    ) -> None:
         queue_length = len(self._pending_regions)
         tile = _Region(region.x0, region.x0 + 1, region.y0, region.y0 + 1)
         x, y = self._region_intervals(tile)
@@ -2482,11 +2507,7 @@ class ProgressiveRenderer:
             duration = perf_counter() - start
             self._record_phase_elapsed("guarded_explicit", duration)
         # An exception retains queue owner, cached valid anchor and counters.
-        column_first = plan.input_axis == "x"
-        self._consume_explicit_prefix(region, tile, column_first=column_first)
-        strip_complete = region.y1 == tile.y1 if column_first else region.x1 == tile.x1
-        if strip_complete:
-            self._guarded_explicit = None
+        self._consume_explicit_prefix(region, tile, column_first=plan.input_axis == "x")
         self._record_classification(state)
         cleared = 0
         if state == Ternary.UNDECIDED:
@@ -2524,9 +2545,6 @@ class ProgressiveRenderer:
             self._classification_record_since(marker), cleared
         )
         self._region_wave_position += 1
-        if not self._pending_regions:
-            self._guarded_explicit_pending = False
-            self._passes += 1
 
     def _refine_gcd_primitive_ray_raster(self, max_pixels: int) -> int:
         start = perf_counter()

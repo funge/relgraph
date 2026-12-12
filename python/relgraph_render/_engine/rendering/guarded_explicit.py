@@ -168,8 +168,8 @@ def _guarded_explicit_plan(
         if expression is None:
             expression = _explicit_row_expression(isolated, ops)
             axis = "y"
-        # Guarded sweeps visit each pixel. Keep their original left-coordinate
-        # anchors until they can skip outputs already settled by preview.
+        # Keep the original left-coordinate admission. Skipping settled
+        # outputs changes scheduling only, never the selected anchor.
         if expression is relation.right:
             plans.append(
                 _GuardedExplicitPlan(
