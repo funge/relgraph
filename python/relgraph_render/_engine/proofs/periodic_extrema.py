@@ -12,9 +12,68 @@ from .periodic_samples import (
     _phase_sample_segments,
 )
 from ..evaluation.functions.core import _eval_expr_set
-from ..formulas.model import _PeriodicExtremumCandidate
-from ..intervals.core import _BOOL_TRUE, _bool_is_true, _periodic_pi_boundaries
+from ..formulas.model import (
+    _PeriodicExtremumCandidate,
+    _bounded_exact_axis_affine,
+    _single_axis_affine,
+)
+from ..intervals.core import (
+    _BOOL_TRUE,
+    _bool_is_true,
+    _fraction_interval,
+    _periodic_pi_boundaries,
+)
 from ..intervals.kernel import _CInterval
+
+
+def _attained_affine_extrema(
+    expression: ast.AST,
+    axis: str,
+    inward: _CInterval,
+    ranges: tuple[_CInterval, ...],
+    ops: _IntervalOps,
+) -> tuple[_CInterval, ...]:
+    """Tupper §§3.2.15, 4.3: certify extrema missed by binary samples."""
+    if not (
+        isinstance(expression, ast.Call)
+        and isinstance(expression.func, ast.Name)
+        and expression.func.id in {"sin", "cos"}
+        and len(expression.args) == 1
+        and not expression.keywords
+        and inward.lo < inward.hi
+        and any(r.lo <= -1 or r.hi >= 1 for r in ranges)
+    ):
+        return ()
+    # Both recognizers require a total affine phase. Preserve non-binary
+    # rational coefficients with outward bounds, including decimal literals.
+    phase = expression.args[0]
+    affine = _single_axis_affine(phase)
+    if affine is not None and affine[0] == axis:
+        scale, offset = ops.point(affine[1]), ops.point(affine[2])
+    else:
+        exact = _bounded_exact_axis_affine(phase)
+        if exact is None or exact[0] != axis:
+            return ()
+        scale = _fraction_interval(exact[1], ops)
+        offset = _fraction_interval(exact[2], ops)
+    if not all(
+        math.isfinite(v)
+        for v in (inward.lo, inward.hi, scale.lo, scale.hi, offset.lo, offset.hi)
+    ):
+        return ()
+
+    first = ops.add(ops.mul(ops.point(inward.lo), scale), offset)
+    last = ops.add(ops.mul(ops.point(inward.hi), scale), offset)
+    # The outer range is only a filter. A whole directed target bracket
+    # strictly between the endpoint enclosures proves actual attainment.
+    return tuple(
+        ops.point(value)
+        for value in (-1.0, 1.0)
+        if any(r.lo <= value <= r.hi for r in ranges)
+        and _phase_pair_crosses_periodic_extremum(
+            first, last, expression.func.id, value > 0, ops
+        )
+    )
 
 
 def _periodic_extremum_candidate_has_chart_solution(

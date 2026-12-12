@@ -4,10 +4,12 @@
 
 import hashlib
 import json
+import math
 import os
 import unittest
 from fractions import Fraction
 from relgraph_render.renderer import ProgressiveRenderer
+from relgraph_render.logic import Ternary
 from relgraph_render.backend import PythonProgressiveSessionBackend
 from relgraph_render.contract import (
     ProgressiveSessionAdvance,
@@ -75,6 +77,84 @@ class AxisCoverAdmissionTests(unittest.TestCase):
         for axis in (axis_x, axis_y):
             self.assertTrue(
                 core._bounded_axis_partition_constraints((diagonal,) * 7 + (axis,))
+            )
+
+
+@unittest.skipUnless(
+    os.environ.get("RELGRAPH_TEST_LIBRARY"), "explicit public kernel required"
+)
+class ExplicitExtremumTests(unittest.TestCase):
+    def render(self, source, bounds, width=1, height=1):
+        renderer = ProgressiveRenderer(
+            source,
+            bounds=bounds,
+            width=width,
+            height=height,
+            max_subdivision_depth=0,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        return renderer.refine().data
+
+    def test_shared_edge_contacts_on_both_axes(self):
+        # The closed cells on BOTH sides of ±1 contain the same extremum.
+        # ±pi/2 lies strictly inside the input strip, never at a sample.
+        for source, width, height in (("y=sin(x)", 32, 16), ("x=sin(y)", 16, 32)):
+            with self.subTest(source=source):
+                data = self.render(source, (-2, 2, -2, 2), width, height)
+                for i, j in ((3, 3), (3, 4), (28, 11), (28, 12)):
+                    col, row = (i, j) if width == 32 else (j, i)
+                    self.assertEqual(data[row * width + col], Ternary.PRESENT)
+                self.assertNotIn(Ternary.UNDECIDED, data)
+
+    def test_decreasing_shifted_rational_and_multiple_periods(self):
+        for source, bounds in (
+            ("y=sin(-3*x)", (0.5, 0.6, -1.2, -1.0)),
+            ("y=cos(2*x+1)", (1.0, 1.25, -1.2, -1.0)),
+            ("x=cos(y-1/3)", (1.0, 1.2, 0.25, 0.5)),
+            ("y=sin(3*x)", (-2.0, 2.0, 1.0, 1.25)),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.render(source, bounds)[0], Ternary.PRESENT)
+
+    def test_outer_overlap_and_excluded_extrema_are_not_witnesses(self):
+        # The nearest binary64 to pi/2 lies just below it. Outward sine
+        # rounding can still include 1 on the wrong side of the target.
+        below = math.pi / 2
+        above = math.nextafter(below, math.inf)
+        for source, bounds in (
+            ("y=sin(x)", (1.5, below, 1.0, 1.25)),
+            ("y=sin(x)", (above, 1.75, 1.0, 1.25)),
+            ("y=sin(x)", (1.5, 1.75, math.nextafter(1.0, math.inf), 1.25)),
+            ("y=sin(x); x<1.55", (1.5, 1.75, 1.0, 1.25)),
+            ("y=cos(floor(x)+0.5)", (-0.25, 0.25, 1.0, 1.25)),
+            ("y=cos(x-1/3+0/(x-1/3))", (0.25, 0.5, 1.0, 1.25)),
+        ):
+            with self.subTest(source=source):
+                self.assertNotEqual(self.render(source, bounds)[0], Ternary.PRESENT)
+
+    def test_only_the_inward_strip_can_certify_the_contact(self):
+        from relgraph_render._engine.rendering.explicit_columns import (
+            _explicit_column_enclosures,
+            _explicit_column_state,
+        )
+
+        renderer = ProgressiveRenderer(
+            "y=sin(x)", width=1, height=1,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        ops = renderer.ops
+        outer = ops.make(1.5, 1.625)
+        output = ops.make(1.0, 1.25)
+        for inward, expected in (
+            (outer, Ternary.PRESENT),
+            (ops.make(1.5, math.pi / 2), Ternary.UNDECIDED),
+            (ops.empty(), Ternary.UNDECIDED),
+        ):
+            column = _explicit_column_enclosures(
+                renderer._explicit_expression, outer, inward, ops
+            )
+            self.assertEqual(
+                _explicit_column_state(column, output, output, ops), expected
             )
 
 

@@ -15,6 +15,7 @@ from relgraph_render._engine.formulas.model import (
     _exact_named_constant_binary64_interval,
 )
 from relgraph_render._engine.proofs import geometry as _geometry
+from relgraph_render._engine.proofs.periodic_extrema import _attained_affine_extrema
 from relgraph_render._engine.formulas.model import _is_name
 import ast
 from dataclasses import dataclass
@@ -132,6 +133,9 @@ def _explicit_row_enclosures(
             and _bool_is_true(connected.defined)
             and len(points) >= 2
         ):
+            extrema = _attained_affine_extrema(expression, "y", witness_y, ranges, ops)
+            slices.extend(extrema)
+            points.extend(extrema)
             # Continuity must hold on the ENTIRE connecting hull. Endpoint
             # enclosures guarantee only [low.hi, high.lo], never their outer
             # hull. The samples attaining these extrema may include the middle
