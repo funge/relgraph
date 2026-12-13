@@ -161,13 +161,15 @@ from bisect import bisect_left
 from bisect import bisect_right
 from itertools import chain
 from dataclasses import dataclass
-from collections import deque
+from collections import OrderedDict, deque
 import math
 from time import monotonic
 import os
 from relgraph_render._engine.formulas.model import parse_formula
 from time import perf_counter
 from dataclasses import replace
+
+_GUARDED_STRIP_LIMIT = 128
 
 _GCD_RASTER_PIXEL_QUANTUM = 256
 
@@ -284,7 +286,6 @@ class _CheapRegionWork:
     region: _Region
     pixels: list[tuple[_Region, Ternary, int | None]]
     stage: _CheapRegionStage = _CheapRegionStage.PIXELS
-    guarded_strips: dict[int, _GuardedExplicit] | None = None
 
     @property
     def fallback_pending(self) -> bool:
@@ -468,6 +469,9 @@ class ProgressiveRenderer:
         # Reuse their one-axis bounds on small tiles and individual pixels.
         self._guarded_pixel_plan = (
             guarded if guarded is not None and guarded.reversed_anchor else None
+        )
+        self._guarded_strips: OrderedDict[int, _GuardedExplicit] | None = (
+            OrderedDict() if self._guarded_pixel_plan is not None else None
         )
         self._guarded_explicit_plan = guarded if self._guarded_pixel_plan is None else None
         self._guarded_explicit_pending = self._guarded_explicit_plan is not None
@@ -1424,11 +1428,9 @@ class ProgressiveRenderer:
         marker = self._classification_record_marker()
         plan = self._guarded_pixel_plan
         if plan is not None and work.stage == _CheapRegionStage.EARLY_PIXELS:
-            # Tupper §4.3: each input column (row) has identical outer and
-            # inward edges throughout this owner. Never share pixel decisions.
             index = col if plan.input_axis == "x" else row
             state = self._classify_cheap_pixel(
-                pixel, context, source="guarded_tile_pixel", guarded_tile=(work, index)
+                pixel, context, source="guarded_tile_pixel", guarded_strip_index=index
             )
         else:
             state = self._classify_cheap_pixel(pixel, context, source="cheap_region_pixel")
@@ -4189,13 +4191,32 @@ class ProgressiveRenderer:
             self._record_classification_clearance(last_record_index, cleared)
         return processed
 
+    def _guarded_tile_strip(
+        self, index: int, domain: _CInterval, inward: _CInterval
+    ) -> _GuardedExplicit:
+        # Tupper §4.5: the fixed plan and raster make each input column
+        # (or row) identify both edge pairs across tiles. Only whole pixels
+        # use this path. Output and guard decisions remain per pixel.
+        strips = self._guarded_strips
+        plan = self._guarded_pixel_plan
+        assert strips is not None and plan is not None
+        cached = strips.get(index)
+        if cached is not None:
+            strips.move_to_end(index)
+            return cached
+        certificate = _guarded_explicit_enclosures(plan, domain, inward, self.ops)
+        if len(strips) >= _GUARDED_STRIP_LIMIT:
+            strips.popitem(last=False)
+        strips[index] = certificate
+        return certificate
+
     def _classify_cheap_pixel(
         self,
         region: _Region,
         context: _ClassificationTraceContext | None,
         *,
         source: str = "cheap_pixel",
-        guarded_tile: tuple[_CheapRegionWork, int] | None = None,
+        guarded_strip_index: int | None = None,
     ) -> Ternary:
         x, y = self._region_intervals(region)
         wx, wy = self._region_witness_intervals(region)
@@ -4207,7 +4228,7 @@ class ProgressiveRenderer:
             witness_y=wy,
             allow_mod_phase_section_absence=False,
             cheap_only=True,
-            guarded_tile=guarded_tile,
+            guarded_strip_index=guarded_strip_index,
             profile_source=source,
             trace_context=context,
         )
@@ -4335,7 +4356,7 @@ class ProgressiveRenderer:
         defer_shared_floor_cases: bool = False,
         trace_context: _ClassificationTraceContext | None = None,
         phase_region_attempt: _PhaseRegionAttempt | None = None,
-        guarded_tile: tuple[_CheapRegionWork, int] | None = None,
+        guarded_strip_index: int | None = None,
         pixel_job_index: int | None = None,
     ) -> Ternary:
         start = perf_counter()
@@ -4423,21 +4444,11 @@ class ProgressiveRenderer:
                 self._record_classification(state)
                 proof_path = f"whole_cover_preview_{state.name.lower()}"
                 return state
-            if guarded_tile is not None:
-                work, index = guarded_tile
+            if guarded_strip_index is not None:
                 plan = self._guarded_pixel_plan
                 assert plan is not None and cheap_only and allow_existence_proof
-                if work.guarded_strips is None:
-                    work.guarded_strips = {}
-                certificate = work.guarded_strips.get(index)
-                if certificate is None:
-                    domain, inward = (
-                        (x, proof_x) if plan.input_axis == "x" else (y, proof_y)
-                    )
-                    certificate = _guarded_explicit_enclosures(
-                        plan, domain, inward, self.ops
-                    )
-                    work.guarded_strips[index] = certificate
+                domain, inward = (x, proof_x) if plan.input_axis == "x" else (y, proof_y)
+                certificate = self._guarded_tile_strip(guarded_strip_index, domain, inward)
                 state = _guarded_explicit_state(
                     plan, certificate, x, y, proof_x, proof_y, self.ops
                 )

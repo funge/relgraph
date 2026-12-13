@@ -563,6 +563,112 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
                 self.assertEqual([item.state for item in pixels], expected)
                 self.assertEqual([r.classify_recorded_box(p) for p in pixels], expected)
 
+    def test_guarded_strip_reuse_and_eviction_preserve_both_axes_and_replay(self):
+        from relgraph_render import renderer as driver
+
+        # Each strip contains a whole period strictly away from zero.
+        # Only the middle eight output cells intersect [-1, 1].
+        d, v = (0, 1 / 256), (-2.25, 2.25)
+        for source, bounds, column in (
+            ("sin(1/x)=y;x>0", d + v, True),
+            ("cos(1/y)=x;y>0", v + d, False),
+        ):
+            expected = bytes(
+                int(4 <= (row if column else col) < 12)
+                for row in range(16)
+                for col in range(16)
+            )
+            runs = []
+            for capacity in (2, driver._GUARDED_STRIP_LIMIT):
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=bounds,
+                    width=16,
+                    height=16,
+                    preview=True,
+                    max_subdivision_depth=0,
+                    record_classification_boxes=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                r.request_refinement()
+                with (
+                    patch.object(driver, "_GUARDED_STRIP_LIMIT", capacity),
+                    patch.object(
+                        driver,
+                        "_guarded_explicit_enclosures",
+                        wraps=driver._guarded_explicit_enclosures,
+                    ) as build,
+                ):
+                    for _ in range(100):
+                        if r.complete:
+                            break
+                        r.refine_budget(max_work_quanta=7, time_budget_seconds=1)
+                        self.assertLessEqual(len(r._guarded_strips), capacity)
+                    self.assertTrue(r.complete)
+                    self.assertEqual(r.snapshot().data, expected)
+                    records = r.recorded_classification_boxes()
+                    runs.append(
+                        (
+                            build.call_count,
+                            [
+                                (
+                                    p.source,
+                                    p.screen_x0,
+                                    p.screen_y0,
+                                    p.state,
+                                    p.proof_path,
+                                )
+                                for p in records
+                            ],
+                        )
+                    )
+                    pixels = [p for p in records if p.source == "guarded_tile_pixel"]
+                    self.assertGreater(len(pixels), 16)
+                    before = tuple(r._guarded_strips)
+                    build.reset_mock()
+                    for item in pixels:
+                        self.assertEqual(r.classify_recorded_box(item), item.state)
+                    self.assertEqual(build.call_count, len(pixels))
+                    self.assertEqual(tuple(r._guarded_strips), before)
+            self.assertLess(runs[1][0], runs[0][0])
+            self.assertEqual(runs[1][1], runs[0][1])
+
+    def test_guarded_strip_cache_is_local_and_failed_build_keeps_valid_entries(self):
+        from relgraph_render import renderer as driver
+
+        def start(left):
+            r = ProgressiveRenderer(
+                "x*x=y;x>0",
+                bounds=(left, left + 4, -2, 2),
+                width=4,
+                height=4,
+                preview=True,
+                library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+            )
+            r.request_refinement()
+            return r
+
+        def strip(r, col):
+            pixel = driver._Region(col, col + 1, 0, 1)
+            x, _ = r._region_intervals(pixel)
+            wx, _ = r._region_witness_intervals(pixel)
+            return r._guarded_tile_strip(col, x, wx)
+
+        a, b = start(0), start(2)
+        with patch.object(driver, "_GUARDED_STRIP_LIMIT", 2):
+            first, second = strip(a, 0), strip(a, 1)
+            self.assertLess(first.ranges[0].hi, strip(b, 0).ranges[0].lo)
+            self.assertIs(strip(a, 0), first)
+            with patch.object(
+                driver, "_guarded_explicit_enclosures", side_effect=InterruptedError
+            ):
+                with self.assertRaises(InterruptedError):
+                    strip(a, 2)
+            self.assertIs(a._guarded_strips[1], second)
+            strip(a, 2)
+            self.assertEqual(tuple(a._guarded_strips), (0, 2))
+            self.assertIsNot(strip(a, 1), second)
+
     def test_guarded_tile_retry_and_miss_keep_the_whole_joint_owner(self):
         from relgraph_render import renderer as driver
 
