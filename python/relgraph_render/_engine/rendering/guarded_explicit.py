@@ -52,6 +52,7 @@ class _GuardedExplicitPlan:
     expression: ast.AST
     guards: tuple[_Relation, ...]
     reversed_anchor: bool = False
+    input_limits: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -196,7 +197,52 @@ def _guarded_explicit_plan(
     # Preserve the established anchor even if a guard is also a reversed
     # equality. Never use a reversed choice to break a forward tie.
     candidates = plans or reversed_plans
-    return candidates[0] if len(candidates) == 1 else None
+    if len(candidates) != 1:
+        return None
+    plan = candidates[0]
+    return replace(plan, input_limits=_guarded_input_limits(plan))
+
+
+def _guarded_input_limits(plan: _GuardedExplicitPlan) -> tuple[float, float] | None:
+    # Tupper §4.4.4: keep a necessary input cover. Ignoring an unsupported
+    # constraint only widens it. Never round an affine root to a nearby pole.
+    lo, hi = -math.inf, math.inf
+    for guard in plan.guards:
+        form = guard.exact_linear_residual
+        if form is None or guard.operator not in ("=", "==", "<=", ">="):
+            continue
+        constant, cx, cy = form
+        scale, other = (cx, cy) if plan.input_axis == "x" else (cy, cx)
+        if other or not scale:
+            continue
+        root = -constant / scale
+        cut = _fraction_lower_float(root)
+        if not math.isfinite(cut) or cut != root:
+            continue
+        if guard.operator in ("=", "=="):
+            lo, hi = max(lo, cut), min(hi, cut)
+        elif (guard.operator == ">=") == (scale > 0):
+            lo = max(lo, cut)
+        else:
+            hi = min(hi, cut)
+    return None if lo == -math.inf and hi == math.inf else (lo, hi)
+
+
+def _guarded_input_undefined(
+    plan: _GuardedExplicitPlan, x: _CInterval, y: _CInterval, ops: _IntervalOps
+) -> bool:
+    # Tupper §§3.2.26–27: every possible input must be undefined. Test
+    # only a forced point on the outer cover, never a sampled endpoint.
+    if plan.input_limits is None:
+        return False
+    domain = x if plan.input_axis == "x" else y
+    lo, hi = plan.input_limits
+    point = max(domain.lo, lo)
+    if point != min(domain.hi, hi):
+        return False
+    t = ops.point(point)
+    gx, gy = (t, y) if plan.input_axis == "x" else (x, t)
+    return _bool_is_false(_eval_expr_set(plan.expression, gx, gy, ops).defined)
 
 
 def _guarded_explicit_enclosures(
@@ -477,6 +523,8 @@ def _guarded_explicit_state(
         hi = min(band.output.hi, inward_output.hi)
         if lo <= hi and all_guards(band.input, ops.make(lo, hi)):
             return Ternary.PRESENT
+    if _guarded_input_undefined(plan, x, y, ops):
+        return Ternary.ABSENT
     # Tupper 4.4.4: discard only inputs excluded by the equation. Every
     # remaining branch must contradict a guard on the full outer box.
     if plan.guards:

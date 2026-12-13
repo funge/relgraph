@@ -112,6 +112,7 @@ from relgraph_render._engine.rendering.guarded_explicit import (
     _guarded_explicit_plan,
     _guarded_explicit_enclosures,
     _guarded_explicit_state,
+    _guarded_input_undefined,
 )
 from relgraph_render._engine.evaluation.context import _formula_dependency
 from relgraph_render._engine.rendering.reflection import _RepresentativeTiles, _SignReflection
@@ -1261,6 +1262,10 @@ class ProgressiveRenderer:
                             wx, wy = self._region_witness_intervals(region)
                             if not self.ops.is_empty(wx) and not self.ops.is_empty(wy):
                                 state = Ternary.PRESENT
+                    if state == Ternary.UNDECIDED:
+                        plan = self._guarded_pixel_plan or self._guarded_explicit_plan
+                        if plan is not None and _guarded_input_undefined(plan, x, y, self.ops):
+                            state = Ternary.ABSENT
                     self._record_classification(state)
                     self._preview_classifications += 1
                     regions += 1

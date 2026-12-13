@@ -495,9 +495,100 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
                 self.assertEqual(record.cleared_pixels, int(expected == Ternary.ABSENT))
                 self.assertEqual(r.classify_recorded_box(record), expected)
 
-    def test_excluded_pole_keeps_original_singleton_fallback(self):
-        r = ProgressiveRenderer(
+    def test_guard_forced_pole_clears_preview_and_retries_interrupted_proof(self):
+        from relgraph_render._engine.rendering import guarded_explicit
+
+        for source in (
             "sin(1/x)=y;x=0",
+            "y=sin(1/x);x<=0;x>=0",
+            "cos(1/(y-0.5))=x;-2*y=-1",
+        ):
+            with self.subTest(source=source):
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=(-2, 2, -2, 2),
+                    width=16,
+                    height=8,
+                    preview=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                owner = r._preview_pending[0]
+                with patch.object(
+                    guarded_explicit, "_eval_expr_set", side_effect=InterruptedError
+                ):
+                    with self.assertRaises(InterruptedError):
+                        r._refine_preview(1, 1)
+                self.assertIs(r._preview_pending[0], owner)
+                self.assertEqual(r.snapshot().data, bytes([Ternary.UNDECIDED]) * 128)
+                r._refine_preview(1, 1)
+                self.assertEqual(r.snapshot().data, bytes([Ternary.ABSENT]) * 128)
+
+    def test_guard_forced_pole_replays_on_original_outer_pixel(self):
+        for source, domain, row in (
+            ("sin(1/x)=y;x=0", (0, 1 / 32), False),
+            ("sin(1/x)=y;x>=0", (-1 / 32, 0), False),
+            ("sin(1/x)=y;-2*x>=0", (0, 1 / 32), False),
+            ("x=cos(1/y);0<=y", (-1 / 32, 0), True),
+        ):
+            with self.subTest(source=source):
+                output = (1, 1.125)
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=output + domain if row else domain + output,
+                    width=1,
+                    height=1,
+                    preview=True,
+                    record_classification_boxes=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                r.request_refinement()
+                r._interactive_region_quantum()
+                self.assertEqual(r.snapshot().data[0], Ternary.ABSENT)
+                record = r.recorded_classification_boxes()[-1]
+                self.assertEqual(record.proof_path, "guarded_explicit_absent")
+                self.assertEqual(r.classify_recorded_box(record), Ternary.ABSENT)
+
+    def test_guard_exclusion_requires_a_proven_undefined_singleton(self):
+        from relgraph_render._engine.rendering.guarded_explicit import (
+            _guarded_input_undefined,
+        )
+
+        for source, hi in (
+            ("sqrt(x)=y;x=0", 0),
+            ("sin(1/x)=y;x=1", 1),
+            ("sin(1/x)=y;x>=0", math.nextafter(0, math.inf)),
+            ("sin(1/x)=y;x+y>=0", 0),
+            ("sin(1/x)=y;x/x=0", 0),
+            ("sin(1/x)=y;10*x=1", 1),
+            ("sin(1/x)=y;x>0", 0),
+            ("sin(1/x)=y;x=0 or y=x", 0),
+        ):
+            with self.subTest(source=source):
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=(-1, 1, -1, 1),
+                    width=1,
+                    height=1,
+                    preview=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                plan = r._guarded_pixel_plan or r._guarded_explicit_plan
+                if " or " in source:
+                    self.assertIsNone(plan)
+                    continue
+                self.assertIsNotNone(plan)
+                if source.endswith("10*x=1"):
+                    self.assertIsNone(plan.input_limits)
+                self.assertFalse(
+                    _guarded_input_undefined(
+                        plan, r.ops.make(-1, hi), r.ops.make(-1, 1), r.ops
+                    )
+                )
+
+    def test_nonlinear_guard_keeps_original_singleton_fallback(self):
+        # Same excluded pole as x=0, outside affine constriction.
+        r = ProgressiveRenderer(
+            "sin(1/x)=y;x*x=0",
             bounds=(0, 1 / 32, 1, 1.125),
             width=1,
             height=1,
@@ -675,7 +766,7 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
         # The only allowed input is undefined. A partial cover cannot paint
         # or crop the original region before the joint proofs run.
         r = ProgressiveRenderer(
-            "sin(1/x)=y;x=0",
+            "sin(1/x)=y;x*x=0",
             bounds=(-2, 2, -2, 2),
             width=4,
             height=4,
