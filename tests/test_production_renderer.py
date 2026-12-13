@@ -501,6 +501,10 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
         for source in (
             "sin(1/x)=y;x=0",
             "sin(1/x)=y;x*x=0",
+            "sin(1/x)=y;x^4=0",
+            "sin(1/x)=y;abs(x)=0",
+            "cos(1/y)=x;0>=abs(y^3)",
+            "sin(1/(x*x-1))=y;abs(x*x-1)=0",
             "cos(1/(y-0.5))=x;4*y*y-4*y<=-1",
             "sin(1/(x*x-1))=y;x*x=1",
             "sin(1/(x-1))=y;x*x=1;x>=0",
@@ -532,6 +536,8 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
         for source, domain, row in (
             ("sin(1/x)=y;x=0", (0, 1 / 32), False),
             ("sin(1/x)=y;x*x=0", (0, 1 / 32), False),
+            ("sin(1/x)=y;x^4=0", (0, 1 / 32), False),
+            ("x=cos(1/y);abs(y)=0", (0, 1 / 32), True),
             ("sin(1/(x-1))=y;x*x<=1", (1, 1 + 1 / 32), False),
             ("x=cos(1/y);-y*y+2*y<=0", (0, 1 / 32), True),
             ("sin(1/x)=y;x>=0", (-1 / 32, 0), False),
@@ -608,6 +614,9 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             ("sin(1/(x-1))=y;x*x<=1", math.nextafter(1, 0), 2),
             ("sin(1/x)=y;-x*x<=0", -1, 1),
             ("sqrt(x)=y;x*x=0", -1, 1),
+            ("sqrt(x)=y;abs(x)=0", -1, 1),
+            ("sin(1/(x+1))=y;(x*x-1)^4=0", -2, 2),
+            ("sin(1/x)=y;x^3<=0", -1, 1),
             ("sin(1/x)=y;x*x<=0.0000000000000001", -1, 1),
         ):
             with self.subTest(source=source):
@@ -659,15 +668,44 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             "x*x/y=0",
             "x*x<1",
             "x*x!=1",
-            "x^4=0",
+            "x^4=1",
         ):
             with self.subTest(guard=guard):
                 self.assertIsNone(_guard_cover(parse_formula(guard).constraints[0], "x"))
 
-    def test_quartic_guard_keeps_original_singleton_fallback(self):
-        # Same excluded pole as x=0, outside quadratic constriction.
+    def test_zero_guard_compositions_keep_the_original_domain_and_sign(self):
+        from relgraph_render._engine.rendering.guarded_explicit import _guard_cover
+
+        zero = ((0.0, 0.0),)
+        for source, expected in (
+            ("abs(x)=0", zero),
+            ("x^4=0", zero),
+            ("0>=abs(x^3)^2", zero),
+            ("sqrt(x)<=0", zero),
+            ("-abs(2*x-1)>=0", ((0.5, 0.5),)),
+            ("0<=-(x+1)^6", ((-1.0, -1.0),)),
+            ("(x*x-1)^4=0", ((-1.0, -1.0), (1.0, 1.0))),
+            ("cbrt(-(x-1))>=0", ((-math.inf, 1.0),)),
+            ("0<=(x*x-1)^3", ((-math.inf, -1.0), (1.0, math.inf))),
+            ("(x*x-1)^3<=0", ((-1.0, 1.0),)),
+            ("abs(x)>=0", None),
+            ("0<=x^4", None),
+            ("sqrt(x)>=0", None),
+            ("x^0=0", None),
+            ("abs(x)=1e-400", None),  # rounds to binary64 zero
+            ("abs(x+0.1)=0", None),  # nonrepresentable root
+            ("abs(1/x)=0", None),
+            ("abs(x+y)=0", None),
+            ("sin(x)=0", None),
+        ):
+            with self.subTest(source=source):
+                guard = parse_formula(source).constraints[0]
+                self.assertEqual(_guard_cover(guard, "x"), expected)
+
+    def test_periodic_guard_keeps_original_singleton_fallback(self):
+        # Here sin(x)=0 isolates the pole, but it has other roots globally.
         r = ProgressiveRenderer(
-            "sin(1/x)=y;x^4=0",
+            "sin(1/x)=y;sin(x)=0",
             bounds=(0, 1 / 32, 1, 1.125),
             width=1,
             height=1,
@@ -845,7 +883,7 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
         # The only allowed input is undefined. A partial cover cannot paint
         # or crop the original region before the joint proofs run.
         r = ProgressiveRenderer(
-            "sin(1/x)=y;x^4=0",
+            "sin(1/x)=y;sin(x)=0",
             bounds=(-2, 2, -2, 2),
             width=4,
             height=4,

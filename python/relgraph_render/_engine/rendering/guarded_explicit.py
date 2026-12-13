@@ -23,6 +23,7 @@ from relgraph_render._engine.formulas.model import (
     _exact_linear_form,
     _exact_polynomial_form,
     _exact_polynomial_residual,
+    _reverse_comparison_operator,
 )
 from relgraph_render._engine.intervals.core import (
     _bool_and,
@@ -221,33 +222,82 @@ def _quadratic_coefficients(
     return a, b, c
 
 
+def _guard_polynomial(guard: _Relation) -> tuple[str, _ExactPolynomialForm | None]:
+    """Return a necessary polynomial comparison with zero, never a witness."""
+    node, op = guard.left, guard.operator
+    if _exact_linear_form(guard.right) != (0, 0, 0):
+        if _exact_linear_form(node) != (0, 0, 0):
+            return op, _exact_polynomial_residual(node, guard.right)
+        node = guard.right
+        if op in ("<=", ">="):
+            op = _reverse_comparison_operator(op)
+
+    # Tupper §§3.2.13–17. On their domains, odd powers and cbrt
+    # preserve sign. A nonnegative outer function can force a zero
+    # argument only for equality or an upper bound of zero.
+    while True:
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            if isinstance(node.op, ast.USub) and op in ("<=", ">="):
+                op = _reverse_comparison_operator(op)
+            node = node.operand
+            continue
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+            power = _constant_integer(node.right)
+            if power is None or power <= 0:
+                break
+            nonnegative = power % 2 == 0
+            node = node.left
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in {"abs", "sqrt", "cbrt"}
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            nonnegative = node.func.id != "cbrt"
+            node = node.args[0]
+        else:
+            break
+        if nonnegative:
+            if op == ">=":
+                return op, None
+            op = "="
+    return op, _exact_polynomial_form(node)
+
+
 def _guard_cover(guard: _Relation, axis: Literal["x", "y"]) -> _InputCover | None:
-    if guard.operator not in ("=", "==", "<=", ">="):
+    op = guard.operator
+    if op not in ("=", "==", "<=", ">="):
         return None
-    equality = guard.operator in ("=", "==")
     if guard.exact_linear_residual is not None:
-        constant, cx, cy = guard.exact_linear_residual
-        scale, other = (cx, cy) if axis == "x" else (cy, cx)
-        if other or not scale:
+        c, cx, cy = guard.exact_linear_residual
+        b, other = (cx, cy) if axis == "x" else (cy, cx)
+        if other:
             return None
-        root = -constant / scale
+        a = Fraction(0)
+    else:
+        op, polynomial = _guard_polynomial(guard)
+        coefficients = _quadratic_coefficients(polynomial, axis)
+        if coefficients is None:
+            return None
+        a, b, c = coefficients
+
+    equality = op in ("=", "==")
+    if not a:
+        if not b:
+            return None
+        root = -c / b
         cut = _fraction_lower_float(root)
         if not math.isfinite(cut) or cut != root:
             return None
         if equality:
             return ((cut, cut),)
-        if (guard.operator == ">=") == (scale > 0):
+        if (op == ">=") == (b > 0):
             return ((cut, math.inf),)
         return ((-math.inf, cut),)
 
-    coefficients = _quadratic_coefficients(
-        _exact_polynomial_residual(guard.left, guard.right), axis
-    )
-    if coefficients is None:
-        return None
-    a, b, c = coefficients
     discriminant = b * b - 4 * a * c
-    if not a or discriminant < 0:
+    if discriminant < 0:
         return None
     delta = Fraction(
         math.isqrt(discriminant.numerator), math.isqrt(discriminant.denominator)
@@ -263,7 +313,7 @@ def _guard_cover(guard: _Relation, axis: Literal["x", "y"]) -> _InputCover | Non
     if equality:
         return ((lo, lo),) if lo == hi else ((lo, lo), (hi, hi))
     # a*(t-lo)*(t-hi) has the sign of a outside the roots.
-    if (guard.operator == "<=") == (a > 0):
+    if (op == "<=") == (a > 0):
         return ((lo, hi),)
     return None if lo == hi else ((-math.inf, lo), (hi, math.inf))
 
