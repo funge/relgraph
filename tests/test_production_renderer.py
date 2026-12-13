@@ -500,6 +500,11 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
 
         for source in (
             "sin(1/x)=y;x=0",
+            "sin(1/x)=y;x*x=0",
+            "cos(1/(y-0.5))=x;4*y*y-4*y<=-1",
+            "sin(1/(x*x-1))=y;x*x=1",
+            "sin(1/(x-1))=y;x*x=1;x>=0",
+            "sin(1/(x*x-1))=y;x*x>=1;x*x<=1",
             "y=sin(1/x);x<=0;x>=0",
             "cos(1/(y-0.5))=x;-2*y=-1",
         ):
@@ -526,6 +531,9 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
     def test_guard_forced_pole_replays_on_original_outer_pixel(self):
         for source, domain, row in (
             ("sin(1/x)=y;x=0", (0, 1 / 32), False),
+            ("sin(1/x)=y;x*x=0", (0, 1 / 32), False),
+            ("sin(1/(x-1))=y;x*x<=1", (1, 1 + 1 / 32), False),
+            ("x=cos(1/y);-y*y+2*y<=0", (0, 1 / 32), True),
             ("sin(1/x)=y;x>=0", (-1 / 32, 0), False),
             ("sin(1/x)=y;-2*x>=0", (0, 1 / 32), False),
             ("x=cos(1/y);0<=y", (-1 / 32, 0), True),
@@ -585,10 +593,81 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
                     )
                 )
 
-    def test_nonlinear_guard_keeps_original_singleton_fallback(self):
-        # Same excluded pole as x=0, outside affine constriction.
+    def test_quadratic_guard_cover_preserves_both_sides_and_defined_contacts(self):
+        from relgraph_render._engine.rendering.guarded_explicit import (
+            _guarded_input_undefined,
+        )
+
+        # Every row retains a possible defined input, even if one endpoint
+        # or one of the two roots is a pole. Contact alone is insufficient.
+        for source, lo, hi in (
+            ("sin(1/(x+1))=y;x*x=1", -2, 2),
+            ("sin(1/(x-1))=y;x*x=1", -2, 2),
+            ("sin(1/(x-1))=y;x*x>=1", -2, 1),
+            ("sin(1/(x+1))=y;1<=x*x", -1, 2),
+            ("sin(1/(x-1))=y;x*x<=1", math.nextafter(1, 0), 2),
+            ("sin(1/x)=y;-x*x<=0", -1, 1),
+            ("sqrt(x)=y;x*x=0", -1, 1),
+            ("sin(1/x)=y;x*x<=0.0000000000000001", -1, 1),
+        ):
+            with self.subTest(source=source):
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=(-2, 2, -2, 2),
+                    width=1,
+                    height=1,
+                    preview=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                self.assertFalse(
+                    _guarded_input_undefined(
+                        r._guarded_pixel_plan, r.ops.make(lo, hi), r.ops.make(-2, 2), r.ops
+                    )
+                )
+
+    def test_quadratic_cover_matches_exact_guard_on_both_sides_of_each_root(self):
+        from relgraph_render._engine.rendering.guarded_explicit import _guard_cover
+
+        for sign in (-1, 1):
+            for operator in ("=", "<=", ">="):
+                guard = f"{sign}*(4*x-1)*(2*x+1){operator}0"
+                cover = _guard_cover(parse_formula(guard).constraints[0], "x")
+                self.assertIsNotNone(cover)
+                for root in (-0.5, 0.25):
+                    for point in (
+                        math.nextafter(root, -math.inf),
+                        root,
+                        math.nextafter(root, math.inf),
+                    ):
+                        x = Fraction(point)
+                        value = sign * (4 * x - 1) * (2 * x + 1)
+                        expected = {"=": value == 0, "<=": value <= 0, ">=": value >= 0}
+                        self.assertEqual(
+                            any(lo <= point <= hi for lo, hi in cover),
+                            expected[operator],
+                            (guard, point),
+                        )
+
+    def test_quadratic_guard_requires_exact_closed_univariate_roots(self):
+        from relgraph_render._engine.rendering.guarded_explicit import _guard_cover
+
+        for guard in (
+            "x*x=2",  # irrational
+            "x*(3*x-1)=0",  # only one representable root
+            "x*x+1=0",
+            "x*y=0",
+            "x*x/y=0",
+            "x*x<1",
+            "x*x!=1",
+            "x^4=0",
+        ):
+            with self.subTest(guard=guard):
+                self.assertIsNone(_guard_cover(parse_formula(guard).constraints[0], "x"))
+
+    def test_quartic_guard_keeps_original_singleton_fallback(self):
+        # Same excluded pole as x=0, outside quadratic constriction.
         r = ProgressiveRenderer(
-            "sin(1/x)=y;x*x=0",
+            "sin(1/x)=y;x^4=0",
             bounds=(0, 1 / 32, 1, 1.125),
             width=1,
             height=1,
@@ -766,7 +845,7 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
         # The only allowed input is undefined. A partial cover cannot paint
         # or crop the original region before the joint proofs run.
         r = ProgressiveRenderer(
-            "sin(1/x)=y;x*x=0",
+            "sin(1/x)=y;x^4=0",
             bounds=(-2, 2, -2, 2),
             width=4,
             height=4,

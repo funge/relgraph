@@ -14,6 +14,7 @@ from relgraph_render._engine.evaluation.context import _EvalSet, _IntervalOps
 from relgraph_render._engine.evaluation.comparisons import _compare_intervals
 from relgraph_render._engine.evaluation.functions.core import _eval_expr, _eval_expr_set
 from relgraph_render._engine.formulas.model import (
+    _ExactPolynomialForm,
     _Formula,
     _Relation,
     _EXACT_DECIMAL_NUMERATOR_ATTR,
@@ -21,6 +22,7 @@ from relgraph_render._engine.formulas.model import (
     _constant_integer,
     _exact_linear_form,
     _exact_polynomial_form,
+    _exact_polynomial_residual,
 )
 from relgraph_render._engine.intervals.core import (
     _bool_and,
@@ -44,6 +46,7 @@ from relgraph_render._engine.rendering.explicit_rows import _explicit_row_expres
 _MAX_NODES = 128
 _MAX_RELATIONS = 16
 _MAX_BITS = 4096
+_InputCover = tuple[tuple[float, float], ...]
 
 
 @dataclass(frozen=True)
@@ -52,7 +55,7 @@ class _GuardedExplicitPlan:
     expression: ast.AST
     guards: tuple[_Relation, ...]
     reversed_anchor: bool = False
-    input_limits: tuple[float, float] | None = None
+    input_limits: _InputCover | None = None
 
 
 @dataclass(frozen=True)
@@ -203,46 +206,108 @@ def _guarded_explicit_plan(
     return replace(plan, input_limits=_guarded_input_limits(plan))
 
 
-def _guarded_input_limits(plan: _GuardedExplicitPlan) -> tuple[float, float] | None:
-    # Tupper §4.4.4: keep a necessary input cover. Ignoring an unsupported
-    # constraint only widens it. Never round an affine root to a nearby pole.
-    lo, hi = -math.inf, math.inf
-    for guard in plan.guards:
-        form = guard.exact_linear_residual
-        if form is None or guard.operator not in ("=", "==", "<=", ">="):
-            continue
-        constant, cx, cy = form
-        scale, other = (cx, cy) if plan.input_axis == "x" else (cy, cx)
+def _quadratic_coefficients(
+    polynomial: _ExactPolynomialForm | None, axis: Literal["x", "y"]
+) -> tuple[Fraction, Fraction, Fraction] | None:
+    if polynomial is None:
+        return None
+    coefficients = [Fraction(0)] * 3
+    for xp, yp, coefficient in polynomial:
+        degree, other = (xp, yp) if axis == "x" else (yp, xp)
+        if other or degree > 2:
+            return None
+        coefficients[degree] = coefficient
+    c, b, a = coefficients
+    return a, b, c
+
+
+def _guard_cover(guard: _Relation, axis: Literal["x", "y"]) -> _InputCover | None:
+    if guard.operator not in ("=", "==", "<=", ">="):
+        return None
+    equality = guard.operator in ("=", "==")
+    if guard.exact_linear_residual is not None:
+        constant, cx, cy = guard.exact_linear_residual
+        scale, other = (cx, cy) if axis == "x" else (cy, cx)
         if other or not scale:
-            continue
+            return None
         root = -constant / scale
         cut = _fraction_lower_float(root)
         if not math.isfinite(cut) or cut != root:
+            return None
+        if equality:
+            return ((cut, cut),)
+        if (guard.operator == ">=") == (scale > 0):
+            return ((cut, math.inf),)
+        return ((-math.inf, cut),)
+
+    coefficients = _quadratic_coefficients(
+        _exact_polynomial_residual(guard.left, guard.right), axis
+    )
+    if coefficients is None:
+        return None
+    a, b, c = coefficients
+    discriminant = b * b - 4 * a * c
+    if not a or discriminant < 0:
+        return None
+    delta = Fraction(
+        math.isqrt(discriminant.numerator), math.isqrt(discriminant.denominator)
+    )
+    if delta * delta != discriminant:
+        return None
+    # Both roots must be exact. Dropping even one can hide a defined point.
+    center, radius = -b / (2 * a), delta / (2 * abs(a))
+    left, right = center - radius, center + radius
+    lo, hi = _fraction_lower_float(left), _fraction_lower_float(right)
+    if not (math.isfinite(lo) and math.isfinite(hi) and lo == left and hi == right):
+        return None
+    if equality:
+        return ((lo, lo),) if lo == hi else ((lo, lo), (hi, hi))
+    # a*(t-lo)*(t-hi) has the sign of a outside the roots.
+    if (guard.operator == "<=") == (a > 0):
+        return ((lo, hi),)
+    return None if lo == hi else ((-math.inf, lo), (hi, math.inf))
+
+
+def _guarded_input_limits(plan: _GuardedExplicitPlan) -> _InputCover | None:
+    # Tupper §4.4.4: keep a necessary cover. Each two-piece constraint
+    # removes a single gap and can increase the component count by at most one.
+    limits = None
+    for guard in plan.guards:
+        cover = _guard_cover(guard, plan.input_axis)
+        if cover is None:
             continue
-        if guard.operator in ("=", "=="):
-            lo, hi = max(lo, cut), min(hi, cut)
-        elif (guard.operator == ">=") == (scale > 0):
-            lo = max(lo, cut)
+        if limits is None:
+            limits = cover
         else:
-            hi = min(hi, cut)
-    return None if lo == -math.inf and hi == math.inf else (lo, hi)
+            limits = tuple(
+                (max(a, c), min(b, d))
+                for a, b in limits
+                for c, d in cover
+                if a <= d and c <= b
+            )
+    return limits
 
 
 def _guarded_input_undefined(
     plan: _GuardedExplicitPlan, x: _CInterval, y: _CInterval, ops: _IntervalOps
 ) -> bool:
-    # Tupper §§3.2.26–27: every possible input must be undefined. Test
-    # only a forced point on the outer cover, never a sampled endpoint.
-    if plan.input_limits is None:
+    # Tupper §§3.2.26–27: check every forced point on the outer cover.
+    if not plan.input_limits:
         return False
     domain = x if plan.input_axis == "x" else y
-    lo, hi = plan.input_limits
-    point = max(domain.lo, lo)
-    if point != min(domain.hi, hi):
-        return False
-    t = ops.point(point)
-    gx, gy = (t, y) if plan.input_axis == "x" else (x, t)
-    return _bool_is_false(_eval_expr_set(plan.expression, gx, gy, ops).defined)
+    found = False
+    for lo, hi in plan.input_limits:
+        left, right = max(domain.lo, lo), min(domain.hi, hi)
+        if left > right:
+            continue
+        if left != right:
+            return False
+        t = ops.point(left)
+        gx, gy = (t, y) if plan.input_axis == "x" else (x, t)
+        if not _bool_is_false(_eval_expr_set(plan.expression, gx, gy, ops).defined):
+            return False
+        found = True
+    return found
 
 
 def _guarded_explicit_enclosures(
@@ -359,16 +424,12 @@ def _undo_affine(
 def _polynomial_preimage(
     plan: _GuardedExplicitPlan, output: _CInterval, ops: _IntervalOps
 ) -> tuple[_CInterval, ...] | None:
-    polynomial = _exact_polynomial_form(plan.expression)
-    if polynomial is None:
+    coefficients = _quadratic_coefficients(
+        _exact_polynomial_form(plan.expression), plan.input_axis
+    )
+    if coefficients is None:
         return None
-    coefficients = [Fraction(0)] * 3
-    for xp, yp, coefficient in polynomial:
-        degree, other = (xp, yp) if plan.input_axis == "x" else (yp, xp)
-        if other or degree > 2:
-            return None
-        coefficients[degree] = coefficient
-    c, b, a = coefficients
+    a, b, c = coefficients
     if not a:
         linear = _undo_affine(output, b, c, ops)
         return None if linear is None else (linear,)
