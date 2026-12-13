@@ -501,6 +501,9 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
         for source in (
             "sin(1/x)=y;x=0",
             "sin(1/x)=y;x*x=0",
+            "sin(1/x)=y;sin(x)=0",
+            "sin(1/x)=y;tan(x)=0",
+            "cos(1/y)=x;0=sin(y)",
             "sin(1/x)=y;x^4=0",
             "sin(1/x)=y;abs(x)=0",
             "cos(1/y)=x;0>=abs(y^3)",
@@ -536,6 +539,7 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
         for source, domain, row in (
             ("sin(1/x)=y;x=0", (0, 1 / 32), False),
             ("sin(1/x)=y;x*x=0", (0, 1 / 32), False),
+            ("sin(1/x)=y;sin(x)=0", (0, 1 / 32), False),
             ("sin(1/x)=y;x^4=0", (0, 1 / 32), False),
             ("x=cos(1/y);abs(y)=0", (0, 1 / 32), True),
             ("sin(1/(x-1))=y;x*x<=1", (1, 1 + 1 / 32), False),
@@ -702,10 +706,78 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
                 guard = parse_formula(source).constraints[0]
                 self.assertEqual(_guard_cover(guard, "x"), expected)
 
-    def test_periodic_guard_keeps_original_singleton_fallback(self):
-        # Here sin(x)=0 isolates the pole, but it has other roots globally.
+    def test_periodic_guard_witness_and_replay_keep_the_exact_root(self):
+        for source, bounds in (
+            ("sin(1/x)=y;sin(x)=0", (3, 3.25, 0.30, 0.32)),
+            ("sin(1/x)=y;0=cos(x)", (1.5, 1.6, 0.58, 0.61)),
+            ("x=cos(1/y);tan(y)=0", (0.94, 0.96, -3.25, -3)),
+            ("sin(1/x)=y;sin(x/3)=0", (9.4, 9.5, 0.10, 0.11)),
+            ("sin(1/x)=y;abs(sin(-x))<=0;x>0", (3, 3.25, 0.30, 0.32)),
+        ):
+            with self.subTest(source=source):
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=bounds,
+                    width=1,
+                    height=1,
+                    preview=True,
+                    record_classification_boxes=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                r._refine_preview(1, 1)
+                self.assertEqual(r.snapshot().data[0], Ternary.UNDECIDED)
+                r.request_refinement()
+                r._interactive_region_quantum()
+                self.assertEqual(r.snapshot().data[0], Ternary.PRESENT)
+                record = r.recorded_classification_boxes()[-1]
+                self.assertEqual(record.proof_path, "guarded_explicit_present")
+                self.assertEqual(r.classify_recorded_box(record), Ternary.PRESENT)
+
+    def test_periodic_guard_never_rounds_a_root_into_a_witness(self):
+        from relgraph_render._engine.rendering.guarded_explicit import (
+            _guarded_restriction_state,
+        )
+
+        for guard, domain, inward, expected in (
+            ("sin(x)=0", (-4, 4), (-4, 4), Ternary.UNDECIDED),
+            ("sin(x)=0", (3, 4), (3, math.pi), Ternary.UNDECIDED),
+            (
+                "sin(x)=0",
+                (3, 4),
+                (math.nextafter(math.pi, math.inf), 4),
+                Ternary.UNDECIDED,
+            ),
+            ("sin(x)=0", (3, 4), (3, 4), Ternary.PRESENT),
+            ("sin(x)=0;y<0", (3, 4), (3, 4), Ternary.UNDECIDED),
+            ("sin(x)=0;1/(x-x)>0", (3, 4), (3, 4), Ternary.UNDECIDED),
+            ("tan(x)=0", (1.5, 1.6), (1.5, 1.6), Ternary.ABSENT),
+            ("sin(x)=0", (1e18, 1e19), (1e18, 1e19), Ternary.UNDECIDED),
+            ("sin(x)>=0", (-1, 1), (-1, 1), Ternary.UNDECIDED),
+            ("sin(x)=1e-400", (-1, 1), (-1, 1), Ternary.UNDECIDED),
+            ("sin(x+y)=0", (-1, 1), (-1, 1), Ternary.UNDECIDED),
+            ("sin(1/x)=0", (-1, 1), (-1, 1), Ternary.UNDECIDED),
+        ):
+            with self.subTest(guard=guard, domain=domain, inward=inward):
+                r = ProgressiveRenderer(
+                    "sin(1/x)=y;" + guard,
+                    bounds=(-4, 4, -2, 2),
+                    width=1,
+                    height=1,
+                    preview=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                x, y = r.ops.make(*domain), r.ops.make(-1, 1)
+                self.assertEqual(
+                    _guarded_restriction_state(
+                        r._guarded_pixel_plan, x, y, r.ops, r.ops.make(*inward), y
+                    ),
+                    expected,
+                )
+
+    def test_nonaffine_phase_keeps_original_singleton_fallback(self):
+        # Here sin(x*x/2)=0 isolates the pole with a non-affine phase.
         r = ProgressiveRenderer(
-            "sin(1/x)=y;sin(x)=0",
+            "sin(1/x)=y;sin(x*x/2)=0",
             bounds=(0, 1 / 32, 1, 1.125),
             width=1,
             height=1,
@@ -883,7 +955,7 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
         # The only allowed input is undefined. A partial cover cannot paint
         # or crop the original region before the joint proofs run.
         r = ProgressiveRenderer(
-            "sin(1/x)=y;sin(x)=0",
+            "sin(1/x)=y;sin(x*x/2)=0",
             bounds=(-2, 2, -2, 2),
             width=4,
             height=4,

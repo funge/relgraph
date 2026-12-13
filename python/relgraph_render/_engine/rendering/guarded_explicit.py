@@ -51,12 +51,21 @@ _InputCover = tuple[tuple[float, float], ...]
 
 
 @dataclass(frozen=True)
+class _PeriodicZero:
+    guard: _Relation
+    scale: Fraction
+    offset: Fraction
+    parity: int
+
+
+@dataclass(frozen=True)
 class _GuardedExplicitPlan:
     input_axis: Literal["x", "y"]
     expression: ast.AST
     guards: tuple[_Relation, ...]
     reversed_anchor: bool = False
     input_limits: _InputCover | None = None
+    periodic_zero: _PeriodicZero | None = None
 
 
 @dataclass(frozen=True)
@@ -204,7 +213,9 @@ def _guarded_explicit_plan(
     if len(candidates) != 1:
         return None
     plan = candidates[0]
-    return replace(plan, input_limits=_guarded_input_limits(plan))
+    return replace(
+        plan, input_limits=_guarded_input_limits(plan), periodic_zero=_periodic_zero(plan)
+    )
 
 
 def _quadratic_coefficients(
@@ -222,12 +233,12 @@ def _quadratic_coefficients(
     return a, b, c
 
 
-def _guard_polynomial(guard: _Relation) -> tuple[str, _ExactPolynomialForm | None]:
-    """Return a necessary polynomial comparison with zero, never a witness."""
+def _zero_comparison(guard: _Relation) -> tuple[str, ast.expr | None]:
+    """Reduce a comparison against exact zero through zero-preserving wrappers."""
     node, op = guard.left, guard.operator
     if _exact_linear_form(guard.right) != (0, 0, 0):
         if _exact_linear_form(node) != (0, 0, 0):
-            return op, _exact_polynomial_residual(node, guard.right)
+            return op, None
         node = guard.right
         if op in ("<=", ">="):
             op = _reverse_comparison_operator(op)
@@ -262,7 +273,36 @@ def _guard_polynomial(guard: _Relation) -> tuple[str, _ExactPolynomialForm | Non
             if op == ">=":
                 return op, None
             op = "="
-    return op, _exact_polynomial_form(node)
+    return op, node
+
+
+def _periodic_zero(plan: _GuardedExplicitPlan) -> _PeriodicZero | None:
+    for guard in plan.guards:
+        if guard.exact_linear_residual is not None or guard.operator not in (
+            "=",
+            "==",
+            "<=",
+            ">=",
+        ):
+            continue
+        op, node = _zero_comparison(guard)
+        if not (
+            op in ("=", "==")
+            and isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in {"sin", "cos", "tan"}
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            continue
+        affine = _exact_linear_form(node.args[0])
+        if affine is None:
+            continue
+        offset, cx, cy = affine
+        scale, other = (cx, cy) if plan.input_axis == "x" else (cy, cx)
+        if scale and not other:
+            return _PeriodicZero(guard, scale, offset, int(node.func.id == "cos"))
+    return None
 
 
 def _guard_cover(guard: _Relation, axis: Literal["x", "y"]) -> _InputCover | None:
@@ -276,7 +316,12 @@ def _guard_cover(guard: _Relation, axis: Literal["x", "y"]) -> _InputCover | Non
             return None
         a = Fraction(0)
     else:
-        op, polynomial = _guard_polynomial(guard)
+        op, node = _zero_comparison(guard)
+        if node is None:
+            op = guard.operator
+            polynomial = _exact_polynomial_residual(guard.left, guard.right)
+        else:
+            polynomial = _exact_polynomial_form(node)
         coefficients = _quadratic_coefficients(polynomial, axis)
         if coefficients is None:
             return None
@@ -360,6 +405,90 @@ def _guarded_input_undefined(
     return found
 
 
+def _defined_hull(result: _EvalSet, ops: _IntervalOps) -> _CInterval | None:
+    if (
+        _bool_is_true(result.defined)
+        and result.branches
+        and all(
+            _bool_is_true(b.defined) and not ops.is_empty(b.interval)
+            for b in result.branches
+        )
+    ):
+        return ops.make(
+            min(b.interval.lo for b in result.branches),
+            max(b.interval.hi for b in result.branches),
+        )
+    return None
+
+
+def _guarded_restriction_state(
+    plan: _GuardedExplicitPlan,
+    x: _CInterval,
+    y: _CInterval,
+    ops: _IntervalOps,
+    witness_x: _CInterval | None = None,
+    witness_y: _CInterval | None = None,
+) -> Ternary:
+    if _guarded_input_undefined(plan, x, y, ops):
+        return Ternary.ABSENT
+    zero = plan.periodic_zero
+    if zero is None:
+        return Ternary.UNDECIDED
+
+    # Tupper §3.2.15. Cover every possible index of n*pi/2 on this
+    # outer box: even for sin and tan, odd for cos. Never scan periods.
+    domain, output = (x, y) if plan.input_axis == "x" else (y, x)
+    phase = ops.add(
+        ops.mul(_fraction_interval(zero.scale, ops), domain),
+        _fraction_interval(zero.offset, ops),
+    )
+    indices = ops.div(phase, ops.pi_multiple(1, 2))
+    if not (-(2**52) <= indices.lo <= indices.hi <= 2**52):
+        return Ternary.UNDECIDED
+    first = math.ceil(indices.lo)
+    first += (first - zero.parity) % 2
+    if first > indices.hi:
+        return Ternary.ABSENT
+    if first + 2 <= indices.hi:
+        return Ternary.UNDECIDED
+
+    root = _undo_affine(ops.pi_multiple(first, 2), zero.scale, zero.offset, ops)
+    if root is None:
+        return Ternary.UNDECIDED
+    if root.hi < domain.lo or domain.hi < root.lo:
+        return Ternary.ABSENT
+    gx, gy = (root, y) if plan.input_axis == "x" else (x, root)
+    result = _eval_expr_set(plan.expression, gx, gy, ops)
+    if _bool_is_false(result.defined):
+        return Ternary.ABSENT
+    if result.branches and all(
+        b.interval.hi < output.lo or output.hi < b.interval.lo for b in result.branches
+    ):
+        return Ternary.ABSENT
+
+    # An outward overlap alone cannot witness a pixel. The full root
+    # bracket must fit, with a common defined output for every branch.
+    if witness_x is None or witness_y is None:
+        return Ternary.UNDECIDED
+    inward, target = (
+        (witness_x, witness_y) if plan.input_axis == "x" else (witness_y, witness_x)
+    )
+    if not inward.lo <= root.lo <= root.hi <= inward.hi:
+        return Ternary.UNDECIDED
+    band = _defined_hull(result, ops)
+    if band is None or not target.lo <= band.lo <= band.hi <= target.hi:
+        return Ternary.UNDECIDED
+    gx, gy = (root, band) if plan.input_axis == "x" else (band, root)
+    # The selected guard holds at the exact target (all removed wrappers
+    # are defined at zero and preserve it). Certify every other guard.
+    if all(
+        _bool_is_true(_guard_truth(g, gx, gy, ops))
+        for g in plan.guards if g is not zero.guard
+    ):
+        return Ternary.PRESENT
+    return Ternary.UNDECIDED
+
+
 def _guarded_explicit_enclosures(
     plan: _GuardedExplicitPlan,
     outer_input: _CInterval,
@@ -378,22 +507,10 @@ def _guarded_explicit_enclosures(
     slices: list[_GuardedSlice] = []
 
     def retain(result: _EvalSet, domain: _CInterval) -> _CInterval | None:
-        if (
-            not ops.is_empty(domain)
-            and _bool_is_true(result.defined)
-            and result.branches
-            and all(
-                _bool_is_true(b.defined) and not ops.is_empty(b.interval)
-                for b in result.branches
-            )
-        ):
-            hull = ops.make(
-                min(b.interval.lo for b in result.branches),
-                max(b.interval.hi for b in result.branches),
-            )
+        hull = None if ops.is_empty(domain) else _defined_hull(result, ops)
+        if hull is not None:
             slices.append(_GuardedSlice(domain, hull))
-            return hull
-        return None
+        return hull
 
     gap = None
     peak_bands = []
@@ -634,8 +751,9 @@ def _guarded_explicit_state(
         hi = min(band.output.hi, inward_output.hi)
         if lo <= hi and all_guards(band.input, ops.make(lo, hi)):
             return Ternary.PRESENT
-    if _guarded_input_undefined(plan, x, y, ops):
-        return Ternary.ABSENT
+    restricted = _guarded_restriction_state(plan, x, y, ops, witness_x, witness_y)
+    if restricted != Ternary.UNDECIDED:
+        return restricted
     # Tupper 4.4.4: discard only inputs excluded by the equation. Every
     # remaining branch must contradict a guard on the full outer box.
     if plan.guards:
