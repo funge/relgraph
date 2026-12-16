@@ -349,6 +349,122 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             **kwargs,
         )
 
+    def test_exact_axis_strips_cover_whole_rows_and_columns(self):
+        from dataclasses import replace
+
+        for axis in ("x", "y"):
+            along = (-8 / 3, 8 / 3)
+            other = (-2, 2)
+            width, height = (256, 192) if axis == "x" else (192, 256)
+            r = ProgressiveRenderer(
+                f"sin(({axis}^3-{axis})/8)=0",
+                bounds=along + other if axis == "x" else other + along,
+                width=width,
+                height=height,
+                preview=True,
+                record_classification_boxes=True,
+                library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+            )
+            for _ in range(128):
+                if r.complete:
+                    break
+                r.refine_budget(max_regions=128, max_work_quanta=128, time_budget_seconds=1)
+            expected = bytes(
+                int((x if axis == "x" else y) in (79, 127, 128, 176))
+                for y in range(height) for x in range(width)
+            )
+            self.assertEqual(r.snapshot().data, expected)
+            cleared = set()
+            for rec in r.recorded_classification_boxes():
+                if rec.source != "exact_axis_strip":
+                    continue
+                self.assertEqual(rec.proof_path, "exact_axis_strip_absent")
+                self.assertEqual(r.classify_recorded_box(rec), Ternary.ABSENT)
+                if axis == "x":
+                    self.assertEqual((rec.screen_y0, rec.screen_y1), (0, height))
+                    cleared.add(rec.screen_x0)
+                else:
+                    self.assertEqual((rec.screen_x0, rec.screen_x1), (0, width))
+                    cleared.add(height - rec.screen_y1)
+                self.assertEqual(rec.cleared_pixels, 192)
+                for forged in (
+                    replace(rec, source="exact_pixel"),
+                    replace(rec, proof_path="exact_pixel_absent"),
+                    replace(rec, screen_x0=-1),
+                    replace(rec, screen_x1=rec.screen_x0 + 2),
+                    replace(rec, screen_y0=0.5),
+                    replace(rec, allow_existence_proof=True),
+                    replace(rec, x_lo=rec.x_hi),
+                ):
+                    self.assertEqual(r.classify_recorded_box(forged), Ternary.UNDECIDED)
+            self.assertTrue({80, 175} <= cleared)
+
+    def test_exact_strip_keeps_original_owner_on_interrupt_and_replay(self):
+        from relgraph_render._engine.proofs import exact_pixel
+        from relgraph_render.traversal import _Region
+
+        r = ProgressiveRenderer(
+            "y=1 or y=-1",
+            bounds=(-2, 2, -8 / 3, 8 / 3),
+            width=192,
+            height=256,
+            preview=True,
+            record_classification_boxes=True,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        # Shift the queue representative away from the left edge. The exact
+        # proof must cover this entire partial row, including the last column.
+        strip = _Region(12, 163, 175, 176)
+        r._paint(_Region(12, 13, 175, 176), Ternary.ABSENT)
+        self.assertTrue(r._activate_pixel_job(12, 175, owner=strip))
+        index = 175 * r.width + 13
+        before = r.snapshot().data
+
+        def step():
+            self.assertEqual(r._active_pixels.popleft(), index)
+            return r._process_pixel_job(
+                index, max_boxes=1, job_position=0, active_queue_length=1
+            )
+
+        with patch.object(exact_pixel, "_constraint_check", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                step()
+        self.assertEqual(r.snapshot().data, before)
+        self.assertNotIn(index, r._exact_pixel_attempted)
+        self.assertEqual(r._pixel_job_regions[index], strip)
+        self.assertEqual(step(), 1)
+        self.assertNotIn(index, r._pixel_jobs)
+        self.assertNotIn(index, r._pixel_job_regions)
+        expected = bytearray(before)
+        expected[index:index + 150] = bytes(150)
+        self.assertEqual(r.snapshot().data, expected)
+        rec = r.recorded_classification_boxes()[-1]
+        self.assertEqual((rec.screen_x0, rec.screen_x1, rec.cleared_pixels), (12, 163, 150))
+        self.assertEqual(r.classify_recorded_box(rec), Ternary.ABSENT)
+        # A live alternative has a witness at the far end of the original
+        # rectangle, outside the representative pixel and its transect.
+        r.formula = parse_formula("y=1 or x=1")
+        self.assertEqual(r.classify_recorded_box(rec), Ternary.UNDECIDED)
+
+    def test_exact_strip_declines_shared_contacts_partial_domains_and_wrong_axes(self):
+        from relgraph_render.traversal import _Region
+
+        for formula, strip in (
+            ("sin((y^3-y)/8)=0", _Region(1, 16, 95, 96)),
+            ("sin((y^3-y)/8)=0", _Region(1, 16, 96, 97)),
+            ("sin((y^3-y)/8)=0", _Region(1, 16, 94, 96)),
+            ("sin(1/y)=0", _Region(1, 16, 64, 65)),
+            ("y=1 or x=0", _Region(1, 16, 42, 43)),
+            ("y=1", _Region(0, 1, 12, 14)),
+        ):
+            r = ProgressiveRenderer(
+                formula, bounds=(-2, 2, -2, 2), width=17, height=128,
+                library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+            )
+            x, y = r._region_intervals(strip)
+            wx, wy = r._region_witness_intervals(strip)
+            self.assertFalse(r._try_exact_pixel_absence(strip, x, y, wx, wy))
+
     def test_periodic_exact_edge_is_absence_only_on_the_original_pixel(self):
         from dataclasses import replace
 

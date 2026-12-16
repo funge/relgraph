@@ -53,6 +53,7 @@ from relgraph_render._engine.proofs.exact_pixel import (
 from relgraph_render._engine.rendering.geometry import (
     _Region,
     _exact_closed_pixel_bounds,
+    _exact_closed_region_bounds,
 )
 from relgraph_render._engine.formulas.lattice import _joint_point_formula_eligible
 from relgraph_render._engine.proofs.lattice import (
@@ -748,15 +749,15 @@ class ProgressiveRenderer:
         return tuple(self._classification_box_records)
 
     def classify_recorded_box(self, record: RecordedBox) -> Ternary:
-        if record.source == "exact_pixel" or record.proof_path == "exact_pixel_absent":
+        if record.source in ("exact_pixel", "exact_axis_strip") or record.proof_path in (
+            "exact_pixel_absent", "exact_axis_strip_absent"
+        ):
             if (
-                record.source != "exact_pixel"
-                or record.proof_path != "exact_pixel_absent"
-                or record.allow_existence_proof
-                or record.screen_x0 is None
-                or record.screen_x1 is None
-                or record.screen_y0 is None
-                or record.screen_y1 is None
+                record.allow_existence_proof
+                or type(record.screen_x0) is not int
+                or type(record.screen_x1) is not int
+                or type(record.screen_y0) is not int
+                or type(record.screen_y1) is not int
             ):
                 return Ternary.UNDECIDED
             region = _Region(
@@ -767,7 +768,14 @@ class ProgressiveRenderer:
             )
             geometry = (self.bounds, self.width, self.height)
             formula = self.formula
-            bounds = _exact_closed_pixel_bounds(*geometry, region)
+            source = self._exact_absence_source(region)
+            if (
+                source is None
+                or record.source != source
+                or record.proof_path != f"{source}_absent"
+            ):
+                return Ternary.UNDECIDED
+            bounds = _exact_closed_region_bounds(*geometry, region)
             if bounds is None:
                 return Ternary.UNDECIDED
             x, y = self._region_intervals(region)
@@ -3610,18 +3618,21 @@ class ProgressiveRenderer:
             self._semantic_chart_proofs += 1
         return success
 
+    def _is_axis_strip(self, region: _Region) -> bool:
+        width = region.x1 - region.x0
+        height = region.y1 - region.y0
+        return (
+            self._formula_dependency == "x" and width == 1 and height > 1
+        ) or (
+            self._formula_dependency == "y" and height == 1 and width > 1
+        )
+
     def _refine_axis_region(
         self,
         region: _Region,
         trace_context: _ClassificationTraceContext | None,
     ) -> bool:
-        x_width = region.x1 - region.x0
-        y_width = region.y1 - region.y0
-        axis_dependency = self._formula_dependency
-        if not (
-            (axis_dependency == "x" and x_width == 1 and y_width > 1)
-            or (axis_dependency == "y" and y_width == 1 and x_width > 1)
-        ):
+        if not self._is_axis_strip(region):
             return False
 
         x_interval, y_interval = self._region_intervals(region)
@@ -3646,7 +3657,7 @@ class ProgressiveRenderer:
         resolved = (
             self._region_unknown_count(region)
             if self._interactive
-            else x_width * y_width
+            else (region.x1 - region.x0) * (region.y1 - region.y0)
         )
         cleared = self._paint(region, state)
         self._region_wave_resolved_pixels += resolved
@@ -3731,6 +3742,13 @@ class ProgressiveRenderer:
             self.ops.make(self._y_edges[region.y0][1], self._y_edges[region.y1][0]),
         )
 
+    def _exact_absence_source(self, region: _Region) -> str | None:
+        if region.is_pixel:
+            return "exact_pixel"
+        if self._is_axis_strip(region):
+            return "exact_axis_strip"
+        return None
+
     def _try_exact_pixel_absence(
         self,
         region: _Region,
@@ -3741,7 +3759,8 @@ class ProgressiveRenderer:
     ) -> bool:
         # Paper section 6: rational original geometry avoids artificial contact
         # in an expanded binary64 cover. Never substitute an inner absence box.
-        if not region.is_pixel or (x.lo, x.hi, y.lo, y.hi) == (
+        source = self._exact_absence_source(region)
+        if source is None or (x.lo, x.hi, y.lo, y.hi) == (
             wx.lo,
             wx.hi,
             wy.lo,
@@ -3750,7 +3769,9 @@ class ProgressiveRenderer:
             return False
         geometry = (self.bounds, self.width, self.height)
         formula = self.formula
-        bounds = _exact_closed_pixel_bounds(*geometry, region)
+        # Prove absence on the full owner, never the transect used by
+        # subpixel refinement or the representative queue index.
+        bounds = _exact_closed_region_bounds(*geometry, region)
         start = perf_counter()
         if bounds is None or not _exact_pixel_absent(formula, bounds, self.ops):
             return False
@@ -3761,7 +3782,7 @@ class ProgressiveRenderer:
             return False
         self._direct_absent_classifications += 1
         self._record_classification_box(
-            "exact_pixel",
+            source,
             x,
             y,
             allow_existence_proof=False,
@@ -3782,7 +3803,7 @@ class ProgressiveRenderer:
                 0,
                 1,
             ),
-            proof_path="exact_pixel_absent",
+            proof_path=f"{source}_absent",
             probe=None,
             fallback_chart_subdivisions=0,
         )
@@ -4015,7 +4036,7 @@ class ProgressiveRenderer:
                     index // self.width,
                     index // self.width + 1,
                 )
-            if not owner_region.is_pixel:
+            if not owner_region.is_pixel and kind != "exact":
                 continue
             if kind == "exact" and all(
                 lo == hi

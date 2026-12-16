@@ -90,8 +90,19 @@ def _exact_closed_pixel_bounds(
     height: int,
     region: _Region,
 ) -> tuple[Fraction, Fraction, Fraction, Fraction] | None:
+    if not region.is_pixel:
+        return None
+    return _exact_closed_region_bounds(bounds, width, height, region)
+
+
+def _exact_closed_region_bounds(
+    bounds: tuple[float, float, float, float],
+    width: int,
+    height: int,
+    region: _Region,
+) -> tuple[Fraction, Fraction, Fraction, Fraction] | None:
     """Original real grid edges, including shared non-binary boundaries."""
-    if not region.is_pixel or width <= 0 or height <= 0:
+    if width <= 0 or height <= 0:
         return None
     if not (
         0 <= region.x0 < region.x1 <= width and 0 <= region.y0 < region.y1 <= height
