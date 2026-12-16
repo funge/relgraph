@@ -4036,7 +4036,9 @@ class ProgressiveRenderer:
                     index // self.width,
                     index // self.width + 1,
                 )
-            if not owner_region.is_pixel and kind != "exact":
+            if not owner_region.is_pixel and (
+                kind != "exact" or not self._is_axis_strip(owner_region)
+            ):
                 continue
             if kind == "exact" and all(
                 lo == hi
