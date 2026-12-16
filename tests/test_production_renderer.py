@@ -349,6 +349,151 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             **kwargs,
         )
 
+    def test_periodic_exact_edge_is_absence_only_on_the_original_pixel(self):
+        from dataclasses import replace
+
+        bounds = (-2.0, 2.0, -8 / 3, 8 / 3)
+        r = ProgressiveRenderer(
+            "cos(1/y)=x;0=sin((y^3-y)/8)",
+            bounds=bounds,
+            width=192,
+            height=256,
+            preview=True,
+            record_classification_boxes=True,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        self.assertEqual(1 - Fraction(bounds[3]) * 48 / 128, Fraction(1, 2**54))
+        for _ in range(128):
+            if r.complete:
+                break
+            r.refine_budget(max_regions=128, max_work_quanta=128, time_budget_seconds=1)
+        data = r.snapshot().data
+        self.assertEqual(data.count(Ternary.UNDECIDED), 0)
+        self.assertEqual(
+            {divmod(i, 192) for i, v in enumerate(data) if v == Ternary.PRESENT},
+            {(79, 121), (176, 121)},
+        )
+        records = [
+            rec for rec in r.recorded_classification_boxes()
+            if rec.proof_path == "exact_pixel_absent"
+        ]
+        self.assertEqual(
+            {(rec.screen_x0, 256 - rec.screen_y1) for rec in records},
+            {(121, 80), (121, 175)},
+        )
+        for rec in records:
+            self.assertEqual(r.classify_recorded_box(rec), Ternary.ABSENT)
+            for forged in (
+                replace(rec, screen_x0=0, screen_x1=1),
+                replace(rec, allow_existence_proof=True),
+                replace(rec, y_lo=rec.y_hi),
+            ):
+                self.assertEqual(r.classify_recorded_box(forged), Ternary.UNDECIDED)
+        r.formula = parse_formula("y=0 or x=cos(1/y)")
+        self.assertEqual(r.classify_recorded_box(records[0]), Ternary.UNDECIDED)
+
+    def test_interrupted_periodic_edge_proof_retries_the_same_owner(self):
+        from relgraph_render._engine.proofs import exact_pixel
+
+        r = ProgressiveRenderer(
+            "cos(1/y)=x;0=sin((y^3-y)/8)",
+            bounds=(-2, 2, -8 / 3, 8 / 3),
+            width=192,
+            height=256,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        index = 80 * r.width + 121
+        self.assertTrue(r._activate_pixel_job(121, 80))
+
+        def step():
+            self.assertEqual(r._active_pixels.popleft(), index)
+            r._process_pixel_job(index, max_boxes=1, job_position=0, active_queue_length=1)
+
+        with patch.object(exact_pixel, "_range_product", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                step()
+        self.assertEqual(r.snapshot().data[index], Ternary.UNDECIDED)
+        self.assertNotIn(index, r._exact_pixel_attempted)
+        step()
+        self.assertEqual(r.snapshot().data[index], Ternary.ABSENT)
+
+    def test_periodic_zero_requires_a_strict_gap_on_both_axes(self):
+        from relgraph_render._engine.proofs.exact_pixel import _exact_pixel_absent
+
+        ops = self.renderer("y=x").ops
+        gap = Fraction(1, 2**54)
+        for axis in ("x", "y"):
+            for sign in (-1, 1):
+                for delta in (-gap, 0, gap):
+                    edge = sorted((sign * Fraction(7, 8), sign * (1 + delta)))
+                    other = (Fraction(-1), Fraction(1))
+                    box = (*edge, *other) if axis == "x" else (*other, *edge)
+                    t = axis
+                    for text in (
+                        f"sin(({t}^3-{t})/8)=0",
+                        f"0=tan({t}*({t}-1)*({t}+1))",
+                        f"sin({t}^8-{t}^6)=0",
+                    ):
+                        with self.subTest(source=text, box=box):
+                            self.assertEqual(
+                                _exact_pixel_absent(parse_formula(text), box, ops),
+                                delta < 0,
+                            )
+
+    def test_periodic_exact_edge_preserves_domain_periods_and_alternatives(self):
+        from relgraph_render._engine.proofs.exact_pixel import _exact_pixel_absent
+
+        ops = self.renderer("y=x").ops
+        box = tuple(map(Fraction, (1, 2, -1, 1)))
+        for source, expected in (
+            ("sin(x)=0", True),
+            ("tan(x)=0", True),  # A pole is not a zero.
+            ("cos(x)=0", False),
+            ("sin(2*x)=0", False),
+            ("0=tan(-2*x)", False),
+            ("sin(x)>=0", False),
+            ("sin(x)=1e-400", False),
+            ("sin(x+0/x)=0", False),
+            ("sin(x+y)=0", False),
+            ("sin(x)=0 or y=0", False),
+            ("sin(x)=0 or y=2", True),
+            ("sin(x^8*x/512)=0", False),
+            ("sin((x-1)+1e-400)=0", True),
+            ("sin((x-1)-1e-400)=0", False),
+            ("sin(1/x)=0", False),
+            ("sin(2*x-2)=0", False),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(
+                    _exact_pixel_absent(parse_formula(source), box, ops), expected
+                )
+
+    def test_periodic_exact_edge_rechecks_the_call_after_cooperation(self):
+        from relgraph_render._engine.proofs.exact_pixel import _exact_pixel_absent
+
+        ops = self.renderer("y=x").ops
+        box = tuple(map(Fraction, (1, 2, -1, 1)))
+        formula = parse_formula("sin(x)=0")
+        calls = 0
+
+        def count():
+            nonlocal calls
+            calls += 1
+
+        ops._cooperative_control = count
+        self.assertTrue(_exact_pixel_absent(formula, box, ops))
+        remaining = calls
+
+        def mutate():
+            nonlocal remaining
+            remaining -= 1
+            if not remaining:
+                formula.constraints[0].left.func.id = "cos"
+
+        ops._cooperative_control = mutate
+        self.assertFalse(_exact_pixel_absent(formula, box, ops))
+        self.assertEqual(remaining, 0)
+
     def test_original_expression_and_unchanged_coordinate_tie(self):
         for source, column, side in (
             ("sin(x)+0.1=y", True, "left"),
