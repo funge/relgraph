@@ -502,6 +502,8 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             "sin(1/x)=y;x=0",
             "sin(1/x)=y;x*x=0",
             "sin(1/x)=y;sin(x)=0",
+            "sin(1/x)=y;sin(x)<=0;sin(x)>=0",
+            "sin(1/x)=y;sin(x)>=0;sin(x)<=0",
             "sin(1/x)=y;tan(x)=0",
             "cos(1/y)=x;0=sin(y)",
             "sin(1/x)=y;x^4=0",
@@ -539,6 +541,8 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
         for source, domain, row in (
             ("sin(1/x)=y;x=0", (0, 1 / 32), False),
             ("sin(1/x)=y;x*x=0", (0, 1 / 32), False),
+            ("sin(1/x)=y;sin(x)<=0", (0, 1 / 32), False),
+            ("x=cos(1/y);0<=tan(y)", (-1 / 32, 0), True),
             ("sin(1/x)=y;sin(x)=0", (0, 1 / 32), False),
             ("sin(1/x)=y;x^4=0", (0, 1 / 32), False),
             ("x=cos(1/y);abs(y)=0", (0, 1 / 32), True),
@@ -773,6 +777,79 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
                     ),
                     expected,
                 )
+
+    def test_periodic_sign_requires_a_safe_crossing_and_preserves_contacts(self):
+        from relgraph_render._engine.rendering.guarded_explicit import (
+            _guarded_restriction_state,
+        )
+
+        absent, unknown = Ternary.ABSENT, Ternary.UNDECIDED
+        # A sign cover can exclude. It cannot witness even a defined contact.
+        for source, domain, target, expected in (
+            ("sin(1/x)=y;sin(x)>=0", (-2, 0), (-1, 1), absent),
+            ("sin(1/x)=y;0>=sin(x)", (0, 2), (-1, 1), absent),
+            ("sin(1/x)=y;sin(-x)>=0", (0, 2), (-1, 1), absent),
+            ("sin(1/x)=y;-sin(x)^3<=0", (-2, 0), (-1, 1), absent),
+            ("sin(1/(x-1))=y;sin(0.1*x-0.1)>=0", (0, 1), (-1, 1), absent),
+            ("sin(1/x)=y;sin(x)>=0", (-2, math.ulp(0.0)), (-1, 1), unknown),
+            ("sin(1/x)=y;sin(x)>=0", (-4, 0), (-1, 1), unknown),
+            ("sin(1/x)=y;tan(x)>=0", (-1, 0), (-1, 1), absent),
+            ("sin(1/x)=y;tan(x)>=0", (-2, 0), (-1, 1), unknown),
+            ("sin(1/x)=y;sin(x)>=0", (1, 2), (-1, 1), unknown),
+            ("sin(1/x)=y;abs(sin(x))>=0", (-2, 0), (-1, 1), unknown),
+            ("sin(1/x)=y;sin(x)>=-1e-400", (-2, 0), (-1, 1), unknown),
+            ("sin(1/x)=y;sin(x*x)>=0", (-2, 0), (-1, 1), unknown),
+            ("x*x=y;sin(x)>=0;sin(x)<=0", (-2, 2), (0, 1), unknown),
+            ("x*x=y;sin(x-1)>=0;sin(x)<=0", (-1, 2), (0, 1), absent),
+            ("x*x=y;sin(x)>=0", (3, 4), (11, 16), absent),
+            ("x*x=y;sin(x)>=0", (3, 4), (9, 10), unknown),
+            ("x*x=y;cos(x)>=0", (1, 2), (3, 4), absent),
+            ("x*x=y;cos(x)>=0", (-2, -1), (3, 4), absent),
+            ("x*x=y;cos(x)>=0", (-2, -1), (1, 2), unknown),
+            ("x*x=y;sin(x)>=0;sin(x)=0", (3, 4), (9, 10), unknown),
+        ):
+            with self.subTest(source=source, domain=domain, target=target):
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=(-4, 4, -2, 16),
+                    width=1,
+                    height=1,
+                    preview=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                plan = r._guarded_pixel_plan or r._guarded_explicit_plan
+                self.assertIsNotNone(plan)
+                x, y = r.ops.make(*domain), r.ops.make(*target)
+                self.assertEqual(
+                    _guarded_restriction_state(plan, x, y, r.ops, x, y), expected
+                )
+
+    def test_sign_cuts_cover_the_zero_and_stop_at_a_tangent_pole(self):
+        from relgraph_render._engine.rendering.guarded_explicit import _periodic_cover
+
+        def cover(guard, lo, hi):
+            r = ProgressiveRenderer(
+                "sin(1/x)=y;" + guard,
+                bounds=(-4, 4, -2, 2),
+                width=1,
+                height=1,
+                preview=True,
+                library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+            )
+            (periodic,) = r._guarded_pixel_plan.periodic_guards
+            return _periodic_cover(periodic, r.ops.make(lo, hi), r.ops)
+
+        # The exact zero is strictly between these adjacent binary64 values.
+        for name, cut, lo, hi in (("sin", math.pi, 3, 4), ("cos", math.pi / 2, 1, 2)):
+            with self.subTest(name=name):
+                left = cover(name + "(x)>=0", lo, hi)
+                right = cover(name + "(x)<=0", lo, hi)
+                self.assertEqual((left.lo, right.hi), (lo, hi))
+                self.assertLessEqual(right.lo, cut)
+                self.assertGreaterEqual(left.hi, math.nextafter(cut, math.inf))
+        pole = math.nextafter(math.pi / 2, math.inf)
+        self.assertIsNone(cover("tan(x)<=0", 0, pole))
+        self.assertIsNone(cover("tan(x)>=0", -pole, 0))
 
     def test_nonaffine_phase_keeps_original_singleton_fallback(self):
         # Here sin(x*x/2)=0 isolates the pole with a non-affine phase.

@@ -51,11 +51,20 @@ _InputCover = tuple[tuple[float, float], ...]
 
 
 @dataclass(frozen=True)
-class _PeriodicZero:
+class _PeriodicGuard:
     guard: _Relation
     scale: Fraction
     offset: Fraction
-    parity: int
+    function: str
+    comparison: str
+
+    @property
+    def parity(self) -> int:
+        return int(self.function == "cos")
+
+    @property
+    def equality(self) -> bool:
+        return self.comparison in ("=", "==")
 
 
 @dataclass(frozen=True)
@@ -65,7 +74,7 @@ class _GuardedExplicitPlan:
     guards: tuple[_Relation, ...]
     reversed_anchor: bool = False
     input_limits: _InputCover | None = None
-    periodic_zero: _PeriodicZero | None = None
+    periodic_guards: tuple[_PeriodicGuard, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -214,7 +223,9 @@ def _guarded_explicit_plan(
         return None
     plan = candidates[0]
     return replace(
-        plan, input_limits=_guarded_input_limits(plan), periodic_zero=_periodic_zero(plan)
+        plan,
+        input_limits=_guarded_input_limits(plan),
+        periodic_guards=_periodic_guards(plan),
     )
 
 
@@ -276,7 +287,8 @@ def _zero_comparison(guard: _Relation) -> tuple[str, ast.expr | None]:
     return op, node
 
 
-def _periodic_zero(plan: _GuardedExplicitPlan) -> _PeriodicZero | None:
+def _periodic_guards(plan: _GuardedExplicitPlan) -> tuple[_PeriodicGuard, ...]:
+    signs = []
     for guard in plan.guards:
         if guard.exact_linear_residual is not None or guard.operator not in (
             "=",
@@ -287,8 +299,7 @@ def _periodic_zero(plan: _GuardedExplicitPlan) -> _PeriodicZero | None:
             continue
         op, node = _zero_comparison(guard)
         if not (
-            op in ("=", "==")
-            and isinstance(node, ast.Call)
+            isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id in {"sin", "cos", "tan"}
             and len(node.args) == 1
@@ -301,8 +312,12 @@ def _periodic_zero(plan: _GuardedExplicitPlan) -> _PeriodicZero | None:
         offset, cx, cy = affine
         scale, other = (cx, cy) if plan.input_axis == "x" else (cy, cx)
         if scale and not other:
-            return _PeriodicZero(guard, scale, offset, int(node.func.id == "cos"))
-    return None
+            candidate = _PeriodicGuard(guard, scale, offset, node.func.id, op)
+            # Preserve priority for a forced zero over a sign restriction.
+            if candidate.equality:
+                return (candidate,)
+            signs.append(candidate)
+    return tuple(signs)
 
 
 def _guard_cover(guard: _Relation, axis: Literal["x", "y"]) -> _InputCover | None:
@@ -421,6 +436,51 @@ def _defined_hull(result: _EvalSet, ops: _IntervalOps) -> _CInterval | None:
     return None
 
 
+def _periodic_cover(
+    periodic: _PeriodicGuard, domain: _CInterval, ops: _IntervalOps
+) -> _CInterval | None:
+    """Return an untrimmed equality bracket or a necessary sign interval."""
+    # Tupper §3.2.15. Cover every possible index of n*pi/2 on this
+    # outer box: even for sin and tan, odd for cos. Never scan periods.
+    phase = ops.add(
+        ops.mul(_fraction_interval(periodic.scale, ops), domain),
+        _fraction_interval(periodic.offset, ops),
+    )
+    indices = ops.div(phase, ops.pi_multiple(1, 2))
+    if not (-(2**52) <= indices.lo <= indices.hi <= 2**52):
+        return None
+    first = math.ceil(indices.lo)
+    first += (first - periodic.parity) % 2
+    if first > indices.hi:
+        return ops.empty() if periodic.equality else None
+    if first + 2 <= indices.hi:
+        return None
+
+    root = _undo_affine(ops.pi_multiple(first, 2), periodic.scale, periodic.offset, ops)
+    if root is None:
+        return None
+    if root.hi < domain.lo or domain.hi < root.lo:
+        return ops.empty() if periodic.equality else None
+
+    if periodic.equality:
+        return root
+
+    # Tupper §§3.2.15, 4.4.4. Only one crossing is possible. On
+    # either side the sign persists until the next zero or pole.
+    if periodic.function == "tan":
+        if not first - 1 < indices.lo <= indices.hi < first + 1:
+            return None
+        rising = True
+    else:
+        # Sine rises through 0 mod 4 and cosine through 3 mod 4.
+        rising = (first + periodic.parity) % 4 == 0
+    if periodic.scale < 0:
+        rising = not rising
+    if rising == (periodic.comparison == ">="):
+        return ops.make(root.lo, domain.hi) if domain.lo < root.lo else None
+    return ops.make(domain.lo, root.hi) if root.hi < domain.hi else None
+
+
 def _guarded_restriction_state(
     plan: _GuardedExplicitPlan,
     x: _CInterval,
@@ -431,33 +491,21 @@ def _guarded_restriction_state(
 ) -> Ternary:
     if _guarded_input_undefined(plan, x, y, ops):
         return Ternary.ABSENT
-    zero = plan.periodic_zero
-    if zero is None:
+    if not plan.periodic_guards:
         return Ternary.UNDECIDED
-
-    # Tupper §3.2.15. Cover every possible index of n*pi/2 on this
-    # outer box: even for sin and tan, odd for cos. Never scan periods.
     domain, output = (x, y) if plan.input_axis == "x" else (y, x)
-    phase = ops.add(
-        ops.mul(_fraction_interval(zero.scale, ops), domain),
-        _fraction_interval(zero.offset, ops),
-    )
-    indices = ops.div(phase, ops.pi_multiple(1, 2))
-    if not (-(2**52) <= indices.lo <= indices.hi <= 2**52):
+    # A single forced zero keeps its full bracket. Otherwise intersect
+    # all necessary sign intervals, each derived on the same outer box.
+    cover = None
+    for periodic in plan.periodic_guards:
+        part = _periodic_cover(periodic, domain, ops)
+        if part is not None:
+            cover = part if cover is None else ops.intersect(cover, part)
+            if ops.is_empty(cover):
+                return Ternary.ABSENT
+    if cover is None:
         return Ternary.UNDECIDED
-    first = math.ceil(indices.lo)
-    first += (first - zero.parity) % 2
-    if first > indices.hi:
-        return Ternary.ABSENT
-    if first + 2 <= indices.hi:
-        return Ternary.UNDECIDED
-
-    root = _undo_affine(ops.pi_multiple(first, 2), zero.scale, zero.offset, ops)
-    if root is None:
-        return Ternary.UNDECIDED
-    if root.hi < domain.lo or domain.hi < root.lo:
-        return Ternary.ABSENT
-    gx, gy = (root, y) if plan.input_axis == "x" else (x, root)
+    gx, gy = (cover, y) if plan.input_axis == "x" else (x, cover)
     result = _eval_expr_set(plan.expression, gx, gy, ops)
     if _bool_is_false(result.defined):
         return Ternary.ABSENT
@@ -468,17 +516,18 @@ def _guarded_restriction_state(
 
     # An outward overlap alone cannot witness a pixel. The full root
     # bracket must fit, with a common defined output for every branch.
-    if witness_x is None or witness_y is None:
+    zero = plan.periodic_guards[0]
+    if not zero.equality or witness_x is None or witness_y is None:
         return Ternary.UNDECIDED
     inward, target = (
         (witness_x, witness_y) if plan.input_axis == "x" else (witness_y, witness_x)
     )
-    if not inward.lo <= root.lo <= root.hi <= inward.hi:
+    if not inward.lo <= cover.lo <= cover.hi <= inward.hi:
         return Ternary.UNDECIDED
     band = _defined_hull(result, ops)
     if band is None or not target.lo <= band.lo <= band.hi <= target.hi:
         return Ternary.UNDECIDED
-    gx, gy = (root, band) if plan.input_axis == "x" else (band, root)
+    gx, gy = (cover, band) if plan.input_axis == "x" else (band, cover)
     # The selected guard holds at the exact target (all removed wrappers
     # are defined at zero and preserve it). Certify every other guard.
     if all(
