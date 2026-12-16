@@ -601,6 +601,7 @@ class ProgressiveRenderer:
         )
         self._preview_deferred: list[_Region] = []
         self._preview_classifications = 0
+        self._preview_cut_depth: int | None = None
         self._preview_active_seconds = 0.0
         self._chord_search: Iterator[tuple[int, int] | None] | None = None
         self._chord_steps = 0
@@ -624,6 +625,13 @@ class ProgressiveRenderer:
             and len(self.formula.alternatives[0]) == 1
         ):
             relation = self.formula.alternatives[0][0]
+            if (
+                region_lookahead
+                and relation.operator in ("<", ">")
+                and self._guarded_pixel_plan is None
+                and not self._gcd_primitive_ray_raster_pending
+            ):
+                self._preview_cut_depth = 0
             if relation.operator in ("=", "==") and relation.composite_periodic_phases:
                 self._chord_search = _chord_probes(
                     relation, self.ops, self._x_edges, self._y_edges
@@ -1242,6 +1250,14 @@ class ProgressiveRenderer:
             ):
                 self.ops.cooperate()
                 region = self._preview_pending.popleft()
+                # FIFO reaches depth d only after finishing every earlier
+                # level. Until the first paint, all coarse parents there split.
+                if (
+                    self._preview_cut_depth is not None
+                    and region.depth > self._preview_cut_depth
+                    and self._pixel_counts[Ternary.UNDECIDED] == self.width * self.height
+                ):
+                    self._preview_cut_depth = region.depth
                 try:
                     x, y = self._region_intervals(region)
                     state = Ternary.UNDECIDED
@@ -2871,6 +2887,12 @@ class ProgressiveRenderer:
 
         area = (region.x1 - region.x0) * (region.y1 - region.y0)
         if self._interactive and area > 64:
+            # Tupper §§4.4.1, 4.4.3: reuse the cut, never a classification.
+            # Keep the rich root test and every tile of at most 64 cells.
+            reuse_cut = (
+                self._preview_cut_depth is not None
+                and 0 < region.depth < self._preview_cut_depth
+            )
             known = unknown = False
             for row in range(region.y0, region.y1):
                 self.ops.cooperate()
@@ -2879,7 +2901,7 @@ class ProgressiveRenderer:
                 ]
                 known = known or Ternary.ABSENT in cells or Ternary.PRESENT in cells
                 unknown = unknown or Ternary.UNDECIDED in cells
-                if known and unknown:
+                if unknown and (known or reuse_cut):
                     children = _split_region(
                         region, dependency=self._formula_dependency
                     )

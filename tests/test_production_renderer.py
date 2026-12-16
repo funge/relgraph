@@ -25,6 +25,109 @@ from relgraph_render.contract import (
 
 
 @unittest.skipUnless(os.environ.get("RELGRAPH_TEST_LIBRARY"), "native kernel required")
+class PreviewCutTests(unittest.TestCase):
+    def renderer(self, source="sin(100*x)+cos(100*y)<0", **overrides):
+        options = dict(
+            bounds=(-1., 1., -1., 1.),
+            width=49, height=37,
+            max_subdivision_depth=0,
+            preview=True, region_lookahead=True,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        return ProgressiveRenderer(source, **(options | overrides))
+
+    def advance(self, r, count=1):
+        return r.refine_budget(
+            max_regions=count, max_boxes=count, max_work_quanta=count,
+            time_budget_seconds=10,
+        )
+
+    def test_repeat_only_completed_empty_levels_with_exact_ownership(self):
+        r = self.renderer()
+        # Root, its four children, then one grandchild. Depth two is
+        # incomplete, even though the first grandchild was inconclusive.
+        before = bytes(self.advance(r, 6).data)
+        self.assertEqual(before, bytes([Ternary.UNDECIDED]) * (49 * 37))
+        self.assertEqual(r._preview_cut_depth, 2)
+        r.request_refinement()
+        with patch.object(r, "_classify_box", wraps=r._classify_box) as classify:
+            self.advance(r)
+            self.assertEqual(classify.call_count, 1)  # rich root
+            previous = r._region_subdivisions
+            for i in range(1, 5):
+                self.advance(r)
+                self.assertEqual(r._region_subdivisions, previous + i)
+                self.assertEqual(classify.call_count, 1)
+                self.assertEqual(bytes(r.snapshot().data), before)
+            owners = [*r._pending_regions, *r._next_regions]
+            self.assertEqual(len(owners), 16)
+            self.assertTrue(all(b.depth == 2 for b in owners))
+            cells = [
+                y * r.width + x
+                for b in owners
+                for y in range(b.y0, b.y1)
+                for x in range(b.x0, b.x1)
+            ]
+            self.assertEqual(sorted(cells), list(range(49 * 37)))
+            self.advance(r)
+            self.assertEqual(classify.call_count, 2)  # first unconfirmed level
+
+    def test_first_paint_or_early_handoff_limits_reuse(self):
+        r = self.renderer("x+y<0")
+        self.advance(r, 256)
+        self.assertGreater(r._preview_classifications, 5)
+        self.assertLess(r._pixel_counts[Ternary.UNDECIDED], r.width * r.height)
+        self.assertEqual(r._preview_cut_depth, 1)
+        # On y < 0, 1/y <= -1 so the preview settles a half immediately.
+        pole = self.renderer("sin(100*x)<1/y", width=29, height=23)
+        self.advance(pole, 128)
+        self.assertEqual(pole._preview_cut_depth, 1)
+        self.assertEqual(pole._pixel_counts[Ternary.ABSENT], 11 * 29)
+        r = self.renderer()
+        self.advance(r, 3)
+        r.request_refinement()
+        with patch.object(r, "_classify_box", wraps=r._classify_box) as classify:
+            self.advance(r, 5)
+            self.assertEqual(classify.call_count, 5)
+
+    def test_distinct_schedulers_and_proof_families_stay_out(self):
+        for source, options in (
+            ("x+y>0", {"preview": False}),
+            ("x+y>0", {"region_lookahead": False}),
+            ("x+y>0", {"record_classification_boxes": True}),
+            ("x+y>0", {"width": 513, "height": 512}),
+            ("x+y=0", {}), ("x+y>=0", {}), ("x>0", {}),
+            ("x>0;y>0", {}), ("x>0 or y>0", {}), ("gcd(x,y)>1", {}),
+        ):
+            with self.subTest(source=source, options=options):
+                self.assertIsNone(self.renderer(source, **options)._preview_cut_depth)
+
+    def test_partial_domains_and_branch_cuts_match_traced_rich_pass(self):
+        for source in (
+            "sin(100*x)<sqrt(cos(100*y))",
+            "atan2(sin(100*y),cos(100*x))>0",
+            "sin(100*x)<1/(10*y)",
+        ):
+            with self.subTest(source=source):
+                masks = []
+                for trace in (False, True):
+                    r = self.renderer(
+                        source, width=29, height=23, record_classification_boxes=trace,
+                    )
+                    self.advance(r, 128)
+                    if not trace:
+                        self.assertGreaterEqual(r._preview_cut_depth, 2)
+                    for _ in range(40):
+                        if r.complete:
+                            break
+                        self.advance(r, 128)
+                    self.assertTrue(r.complete)
+                    masks.append(bytes(r.snapshot().data))
+                self.assertEqual(masks[0], masks[1])
+                self.assertIn(Ternary.PRESENT, masks[0])
+
+
+@unittest.skipUnless(os.environ.get("RELGRAPH_TEST_LIBRARY"), "native kernel required")
 class ResidualBoxCacheTests(unittest.TestCase):
     def relation(self, source):
         return parse_formula(source).constraints[0]
