@@ -504,6 +504,9 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             "sin(1/x)=y;sin(x)=0",
             "sin(1/x)=y;sin(x)<=0;sin(x)>=0",
             "sin(1/x)=y;sin(x)>=0;sin(x)<=0",
+            "sin(1/(x^3-x))=y;sin((x^3-x)/4)=0",
+            "sin(1/x)=y;sin((x^3+x)/4)=0",
+            "x=cos(1/(y^3-y));tan(y*(y-1)*(y+1)/4)=0",
             "sin(1/x)=y;sin(x*x*x/4)=0",
             "sin(1/x)=y;sin(x^4/8)=0",
             "sin(1/(x*x-1))=y;sin((x^4-1)/8)=0",
@@ -550,6 +553,8 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             ("sin(1/x)=y;x*x=0", (0, 1 / 32), False),
             ("sin(1/x)=y;sin(x)<=0", (0, 1 / 32), False),
             ("x=cos(1/y);0<=tan(y)", (-1 / 32, 0), True),
+            ("sin(1/x)=y;sin((x^3-x)/4)=0", (0, 1 / 32), False),
+            ("x=cos(1/y);tan(y^2*(y+1))=0", (-1 / 32, 0), True),
             ("sin(1/x)=y;sin(x^3)=0", (0, 1 / 32), False),
             ("x=cos(1/y);tan(y^8)=0", (-1 / 32, 0), True),
             ("sin(1/x)=y;sin(x*x/2)=0", (0, 1 / 32), False),
@@ -722,6 +727,11 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
 
     def test_periodic_guard_witness_and_replay_keep_the_exact_root(self):
         for source, bounds in (
+            ("sin(1/x)=y;sin((x^3-x)/4)=0", (1, 2, 0.8, 0.9)),
+            ("sin(1/x)=y;sin((x^3-2*x)/4)=0", (-1.5, -1.4, -0.7, -0.6)),
+            ("x=cos(1/y);0=tan(y^2*(3*y-1))", (-1, -0.9, 0.3, 0.4)),
+            ("sin(1/x)=y;sin(x*(x-1)^2/8)=0", (0.9, 1.1, 0.8, 0.9)),
+            ("sin(1/x)=y;sin(x*((x-1)^3+8)/16)=0", (-1.1, -0.9, -0.9, -0.8)),
             ("sin(1/x)=y;sin(x^3)=0", (-1.5, -1.4, -0.7, -0.6)),
             ("sin(1/x)=y;cos(-x^4/2+1)=0", (-1.6, -1.5, -0.7, -0.6)),
             ("sin(1/x)=y;tan(x^5/8)=0", (-2, -1.8, -0.55, -0.45)),
@@ -872,13 +882,13 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
 
     def test_shifted_power_requires_an_exact_total_single_axis_identity(self):
         from relgraph_render._engine.rendering.guarded_explicit import (
+            _phase_coefficients,
             _shifted_power_phase,
         )
 
         def phase(source):
-            return _shifted_power_phase(
-                parse_formula(source + "=0").constraints[0].left, "x"
-            )
+            node = parse_formula(source + "=0").constraints[0].left
+            return _shifted_power_phase(_phase_coefficients(node, "x"))
 
         for source in ("(x-1)^3/4", "(x^3-3*x^2+3*x-1)/4"):
             self.assertEqual(phase(source), (3, Fraction(1, 4), -1, 0))
@@ -896,6 +906,32 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
         ):
             with self.subTest(source=source):
                 self.assertIsNone(phase(source))
+
+    def test_factored_phase_retains_nonrepresentable_root_brackets(self):
+        from relgraph_render._engine.rendering.guarded_explicit import (
+            _guarded_restriction_state,
+        )
+
+        source = "sin(1/x)=y;sin(x^2*(3*x-1))=0"
+        r = ProgressiveRenderer(
+            source, bounds=(0, 0.5, -1, 1), width=1, height=1,
+            preview=True, library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        lo, hi = 1 / 3, math.nextafter(1 / 3, math.inf)
+        self.assertLess(Fraction(lo), Fraction(1, 3))
+        self.assertGreater(Fraction(hi), Fraction(1, 3))
+        x, y = r.ops.make(0, 0.5), r.ops.make(-1, 1)
+        for a, b, expected in (
+            (0, lo, Ternary.UNDECIDED),
+            (hi, 0.5, Ternary.UNDECIDED),
+            (lo, hi, Ternary.PRESENT),
+        ):
+            self.assertEqual(
+                _guarded_restriction_state(
+                    r._guarded_pixel_plan, x, y, r.ops, r.ops.make(a, b), y
+                ),
+                expected,
+            )
 
     def test_power_phase_checks_all_preimages_before_exclusion(self):
         from relgraph_render._engine.rendering.guarded_explicit import (
@@ -930,7 +966,23 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             ("sin(1/x)=y;sin(x^3)=0", (-1, 1), (-1, 1), (-1, 1), absent),
             ("sin(1/x)=y;sin(x^3)=0", (1, 1.5), (1, cube_lo), (0, 1), unknown),
             ("sin(1/x)=y;sin(x^3)=0", (1, 1.5), (cube_hi, 1.5), (0, 1), unknown),
-            ("sin(1/x)=y;sin(x^3-x)=0", (-1, 1), (-1, 1), (-1, 1), unknown),
+            ("sin(1/x)=y;sin(x^3-x)=0", (-1, 1), (-1, 1), (-1, 1), present),
+            ("sin(1/x)=y;sin(x^3-x)=0", (-1, 1), (-0.9, 0.9), (-1, 1), unknown),
+            ("sin(1/x)=y;sin(x^3-x)=0", (-1, 1), (-1, 1), (-0.5, 0.5), absent),
+            ("x*x=y;sin(x^3-x)=0", (-1, 1), (0, 0.5), (0, 0.5), present),
+            ("sin(1/x)=y;sin(x^3-x)=0;x>0", (-1, 1), (-1, 0), (-1, 1), unknown),
+            ("sin(1/x)=y;sin(x^3-x)=0;x<0", (-1, 1), (-1, 0), (-1, 1), present),
+            ("sin(1/x)=y;sin(x^3-x)=0;1/(x+1)>0", (-1, 0), (-1, 0), (-1, 1), unknown),
+            ("sin(1/x)=y;sin((x^8-x^6)/128)=0", (-2, 2), (-2, 2), (0, 1), present),
+            # t=0 is the only real root, including for a tiny exact offset.
+            ("x*x=y;sin(x^3+1e-400*x)=0", (-1, 1), (0.1, 1), (0, 1), unknown),
+            # The outer box reaches a nonzero multiple of pi.
+            ("sin(1/x)=y;sin(x^3-x)=0", (1.5, 2), (1.5, 2), (0, 1), unknown),
+            ("sin(1/x)=y;tan(x^3-x)=0", (1.5, 2), (1.5, 2), (0, 1), unknown),
+            ("sin(1/x)=y;cos(x^3-x)=0", (-1, 1), (-1, 1), (-1, 1), unknown),
+            ("sin(1/x)=y;sin(x^3-x+0/x)=0", (-1, 1), (-1, 1), (-1, 1), unknown),
+            ("sin(1/x)=y;sin(x^3-x+y)=0", (-1, 1), (-1, 1), (-1, 1), unknown),
+            ("sin(1/x)=y;sin(x^4-x^2-x)=0", (-1, 1), (-1, 1), (-1, 1), unknown),
             ("x*x=y;sin(x^6+1e-400)=0", (-1, 1), (-1, 1), (0, 1), unknown),
             ("sin(1/x)=y;sin(x^3+1)=0", (-2, 0), (-2, 0), (-1, 1), unknown),
             ("sin(1/x)=y;sin(x^3+1)=0", (-1.1, 0), (-1.1, 0), (-1, 1), present),

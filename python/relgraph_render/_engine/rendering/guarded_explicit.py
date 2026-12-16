@@ -58,9 +58,10 @@ class _PeriodicGuard:
     offset: Fraction
     function: str
     comparison: str
-    # Phase = scale * (input + shift)^degree + offset.
+    # Phase = t^factor_degree * (scale * (t + shift)^degree + offset).
     degree: int = 1
     shift: Fraction = Fraction(0)
+    factor_degree: int = 0
 
     @property
     def parity(self) -> int:
@@ -291,10 +292,9 @@ def _zero_comparison(guard: _Relation) -> tuple[str, ast.expr | None]:
     return op, node
 
 
-def _shifted_power_phase(
+def _phase_coefficients(
     node: ast.expr, axis: Literal["x", "y"]
-) -> tuple[int, Fraction, Fraction, Fraction] | None:
-    """Recognize only a*(t+s)^n+d, including expanded and factored forms."""
+) -> dict[int, Fraction] | None:
     polynomial = _exact_polynomial_form(node)
     if not polynomial:
         return None
@@ -304,9 +304,16 @@ def _shifted_power_phase(
         if other or degree > 8:
             return None
         coefficients[degree] = coefficient
-    n = max(coefficients)
-    if n < 2:
+    return coefficients
+
+
+def _shifted_power_phase(
+    coefficients: dict[int, Fraction] | None,
+) -> tuple[int, Fraction, Fraction, Fraction] | None:
+    """Recognize only a*(t+s)^n+d, including expanded and factored forms."""
+    if not coefficients or max(coefficients) < 2:
         return None
+    n = max(coefficients)
     scale = coefficients[n]
     shift = coefficients.get(n - 1, Fraction(0)) / (n * scale)
     if not _bounded_coefficients(scale, shift):
@@ -322,9 +329,33 @@ def _shifted_power_phase(
     return (n, scale, shift, offset) if _bounded_coefficients(offset) else None
 
 
+def _factored_zero(
+    guard: _Relation,
+    function: str,
+    comparison: str,
+    coefficients: dict[int, Fraction] | None,
+) -> _PeriodicGuard | None:
+    """Retain t=0 alongside the roots of a linear or shifted-power cofactor."""
+    if not coefficients or min(coefficients) == 0:
+        return None
+    k = min(coefficients)
+    rest = {i - k: c for i, c in coefficients.items()}
+    if max(rest) == 1:
+        if not _bounded_coefficients(rest[1], rest[0]):
+            return None
+        return _PeriodicGuard(
+            guard, rest[1], rest[0], function, comparison, factor_degree=k
+        )
+    phase = _shifted_power_phase(rest)
+    if phase is None:
+        return None
+    n, scale, shift, offset = phase
+    return _PeriodicGuard(guard, scale, offset, function, comparison, n, shift, k)
+
+
 def _periodic_guards(plan: _GuardedExplicitPlan) -> tuple[_PeriodicGuard, ...]:
     signs = []
-    power = None
+    power = factored = None
     for guard in plan.guards:
         if guard.exact_linear_residual is not None or guard.operator not in (
             "=",
@@ -345,12 +376,15 @@ def _periodic_guards(plan: _GuardedExplicitPlan) -> tuple[_PeriodicGuard, ...]:
         affine = _exact_linear_form(node.args[0])
         if affine is None:
             if op in ("=", "==") and power is None:
-                phase = _shifted_power_phase(node.args[0], plan.input_axis)
+                coefficients = _phase_coefficients(node.args[0], plan.input_axis)
+                phase = _shifted_power_phase(coefficients)
                 if phase is not None:
                     n, scale, shift, offset = phase
                     power = _PeriodicGuard(
                         guard, scale, offset, node.func.id, op, n, shift
                     )
+                elif factored is None and node.func.id in {"sin", "tan"}:
+                    factored = _factored_zero(guard, node.func.id, op, coefficients)
             continue
         offset, cx, cy = affine
         scale, other = (cx, cy) if plan.input_axis == "x" else (cy, cx)
@@ -360,7 +394,11 @@ def _periodic_guards(plan: _GuardedExplicitPlan) -> tuple[_PeriodicGuard, ...]:
             if candidate.equality:
                 return (candidate,)
             signs.append(candidate)
-    return (power,) if power is not None else tuple(signs)
+    if power is not None:
+        return (power,)
+    if signs:
+        return tuple(signs)
+    return (factored,) if factored is not None else ()
 
 
 def _guard_cover(guard: _Relation, axis: Literal["x", "y"]) -> _InputCover | None:
@@ -524,6 +562,58 @@ def _periodic_cover(
     return ops.make(domain.lo, root.hi) if root.hi < domain.hi else None
 
 
+def _periodic_power_roots(
+    zero: _PeriodicGuard, domain: _CInterval, ops: _IntervalOps
+) -> tuple[_CInterval, ...] | None:
+    # Tupper §§3.2.13–15. Isolate one periodic target in the powered
+    # coordinate. A clipped even root would not prove existence.
+    shifted = ops.add(domain, _fraction_interval(zero.shift, ops))
+    if not (math.isfinite(shifted.lo) and math.isfinite(shifted.hi)):
+        return None
+    if zero.degree == 2:
+        magnitude = ops.abs(shifted)
+        powered = ops.mul(magnitude, magnitude)
+    else:
+        powered = _pow_interval(shifted, zero.degree, ops)
+    if not (math.isfinite(powered.lo) and math.isfinite(powered.hi)):
+        return None
+    if zero.factor_degree:
+        # Tupper §§3.2.15, 3.2.25, 4.4.4. Only the zero index can solve
+        # sin or tan inside (-pi,pi), even if a tangent pole intervenes.
+        cofactor = ops.add(
+            ops.mul(_fraction_interval(zero.scale, ops), powered),
+            _fraction_interval(zero.offset, ops),
+        )
+        factor = _pow_interval(domain, zero.factor_degree, ops)
+        if not all(
+            math.isfinite(v) for v in (factor.lo, factor.hi, cofactor.lo, cofactor.hi)
+        ):
+            return None
+        phase = ops.mul(factor, cofactor)
+        limit = ops.pi_multiple(1, 1).lo
+        if not -limit < phase.lo <= phase.hi < limit:
+            return None
+        origin = (ops.point(0.0),)
+        value = -zero.offset / zero.scale
+        if zero.degree % 2 == 0 and value < 0:
+            return origin
+        if not _bounded_coefficients(value):
+            return None
+        roots = _power_preimages(
+            _fraction_interval(value, ops), zero.degree, Fraction(1), zero.shift, ops
+        )
+        return None if roots is None else origin + roots
+
+    target = _periodic_cover(zero, powered, ops)
+    if target is None:
+        return None
+    if ops.is_empty(target):
+        return ()
+    if zero.degree % 2 == 0 and target.lo < 0:
+        return None
+    return _power_preimages(target, zero.degree, Fraction(1), zero.shift, ops)
+
+
 def _guarded_restriction_state(
     plan: _GuardedExplicitPlan,
     x: _CInterval,
@@ -538,27 +628,8 @@ def _guarded_restriction_state(
         return Ternary.UNDECIDED
     domain, output = (x, y) if plan.input_axis == "x" else (y, x)
     zero = plan.periodic_guards[0]
-    if zero.degree > 1:
-        # Tupper §§3.2.13–15. Isolate one periodic target in the powered
-        # coordinate. A clipped even root would not prove existence.
-        shifted = ops.add(domain, _fraction_interval(zero.shift, ops))
-        if not (math.isfinite(shifted.lo) and math.isfinite(shifted.hi)):
-            return Ternary.UNDECIDED
-        if zero.degree == 2:
-            magnitude = ops.abs(shifted)
-            powered = ops.mul(magnitude, magnitude)
-        else:
-            powered = _pow_interval(shifted, zero.degree, ops)
-        if not (math.isfinite(powered.lo) and math.isfinite(powered.hi)):
-            return Ternary.UNDECIDED
-        target = _periodic_cover(zero, powered, ops)
-        if target is None:
-            return Ternary.UNDECIDED
-        if ops.is_empty(target):
-            return Ternary.ABSENT
-        if zero.degree % 2 == 0 and target.lo < 0:
-            return Ternary.UNDECIDED
-        roots = _power_preimages(target, zero.degree, Fraction(1), zero.shift, ops)
+    if zero.degree > 1 or zero.factor_degree:
+        roots = _periodic_power_roots(zero, domain, ops)
         if roots is None:
             return Ternary.UNDECIDED
         state = Ternary.ABSENT
@@ -759,7 +830,9 @@ def _power_preimages(
     """Cover every input with (scale*t + offset)^degree in output."""
     if degree % 2 == 0 and output.hi < 0:
         return ()
-    if degree == 2:
+    if degree == 1:
+        root = output
+    elif degree == 2:
         root = ops.sqrt(output)
     elif degree == 3:
         root = ops.cbrt(output)
