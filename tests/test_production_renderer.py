@@ -504,6 +504,10 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             "sin(1/x)=y;sin(x)=0",
             "sin(1/x)=y;sin(x)<=0;sin(x)>=0",
             "sin(1/x)=y;sin(x)>=0;sin(x)<=0",
+            "sin(1/x)=y;sin(x*x*x/4)=0",
+            "sin(1/x)=y;sin(x^4/8)=0",
+            "sin(1/(x*x-1))=y;sin((x^4-1)/8)=0",
+            "sin(1/(x-1))=y;sin(0.1*(x-1)^3)=0",
             "sin(1/x)=y;sin(x*x/2)=0",
             "sin(1/(x*x-1))=y;sin(x*x-1)=0",
             "sin(1/(x-1))=y;sin(0.1*x*x-0.2*x+0.1)=0",
@@ -546,6 +550,8 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             ("sin(1/x)=y;x*x=0", (0, 1 / 32), False),
             ("sin(1/x)=y;sin(x)<=0", (0, 1 / 32), False),
             ("x=cos(1/y);0<=tan(y)", (-1 / 32, 0), True),
+            ("sin(1/x)=y;sin(x^3)=0", (0, 1 / 32), False),
+            ("x=cos(1/y);tan(y^8)=0", (-1 / 32, 0), True),
             ("sin(1/x)=y;sin(x*x/2)=0", (0, 1 / 32), False),
             ("sin(1/x)=y;sin(x)=0", (0, 1 / 32), False),
             ("sin(1/x)=y;x^4=0", (0, 1 / 32), False),
@@ -716,6 +722,11 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
 
     def test_periodic_guard_witness_and_replay_keep_the_exact_root(self):
         for source, bounds in (
+            ("sin(1/x)=y;sin(x^3)=0", (-1.5, -1.4, -0.7, -0.6)),
+            ("sin(1/x)=y;cos(-x^4/2+1)=0", (-1.6, -1.5, -0.7, -0.6)),
+            ("sin(1/x)=y;tan(x^5/8)=0", (-2, -1.8, -0.55, -0.45)),
+            ("x=cos(1/y);sin(y^7/32)=0", (0.8, 0.9, -2, -1.8)),
+            ("sin(1/(x-1))=y;sin((x^4-1)/8)=0", (-2, 2, -1, 1)),
             ("sin(1/x)=y;sin(x*x)=0", (1.7, 1.8, 0.5, 0.6)),
             ("sin(1/x)=y;cos(-x^2)=0", (-1.3, -1.2, -0.8, -0.7)),
             ("x=cos(1/y);tan(y*y)=0", (0.8, 0.9, -1.8, -1.7)),
@@ -859,13 +870,45 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
         self.assertIsNone(cover("tan(x)<=0", 0, pole))
         self.assertIsNone(cover("tan(x)>=0", -pole, 0))
 
-    def test_quadratic_phase_checks_both_preimages_before_exclusion(self):
+    def test_shifted_power_requires_an_exact_total_single_axis_identity(self):
+        from relgraph_render._engine.rendering.guarded_explicit import (
+            _shifted_power_phase,
+        )
+
+        def phase(source):
+            return _shifted_power_phase(
+                parse_formula(source + "=0").constraints[0].left, "x"
+            )
+
+        for source in ("(x-1)^3/4", "(x^3-3*x^2+3*x-1)/4"):
+            self.assertEqual(phase(source), (3, Fraction(1, 4), -1, 0))
+        self.assertEqual(
+            phase("-0.1*(x+0.5)^8+3"), (8, Fraction(-1, 10), Fraction(1, 2), 3)
+        )
+        for source in (
+            "x^3-x",
+            "x^3-3*x^2-1",  # missing +3*x
+            "x^4-x*x",
+            "x^3+1e-400*x",
+            "x^3+0/x",
+            "x^3+y",
+            "x^8*x",
+        ):
+            with self.subTest(source=source):
+                self.assertIsNone(phase(source))
+
+    def test_power_phase_checks_all_preimages_before_exclusion(self):
         from relgraph_render._engine.rendering.guarded_explicit import (
             _guarded_restriction_state,
         )
 
         # At +1 the equation is undefined. At -1 it has a valid value.
         pair = "sin(1/(x-1))=y;sin(x*x-1)=0"
+        # Adjacent binary64 values around the true cube root of pi.
+        cube_lo = float.fromhex("0x1.76ef7e73104b7p+0")
+        cube_hi = math.nextafter(cube_lo, math.inf)
+        self.assertLess(Fraction(cube_lo) ** 3, Fraction("3.141592653589793"))
+        self.assertGreater(Fraction(cube_hi) ** 3, Fraction("3.1415926535897933"))
         lo = math.sqrt(math.pi)
         hi = math.nextafter(lo, math.inf)
         present, absent, unknown = Ternary.PRESENT, Ternary.ABSENT, Ternary.UNDECIDED
@@ -884,7 +927,14 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             ("sin(1/x)=y;tan(x*x)=0", (1.2, 1.3), (1.2, 1.3), (-1, 1), absent),
             ("sin(1/x)=y;sin(x*x+0/x)=0", (-1, 1), (-1, 1), (-1, 1), unknown),
             ("sin(1/x)=y;sin(x*x+y)=0", (-1, 1), (-1, 1), (-1, 1), unknown),
-            ("sin(1/x)=y;sin(x^3)=0", (-1, 1), (-1, 1), (-1, 1), unknown),
+            ("sin(1/x)=y;sin(x^3)=0", (-1, 1), (-1, 1), (-1, 1), absent),
+            ("sin(1/x)=y;sin(x^3)=0", (1, 1.5), (1, cube_lo), (0, 1), unknown),
+            ("sin(1/x)=y;sin(x^3)=0", (1, 1.5), (cube_hi, 1.5), (0, 1), unknown),
+            ("sin(1/x)=y;sin(x^3-x)=0", (-1, 1), (-1, 1), (-1, 1), unknown),
+            ("x*x=y;sin(x^6+1e-400)=0", (-1, 1), (-1, 1), (0, 1), unknown),
+            ("sin(1/x)=y;sin(x^3+1)=0", (-2, 0), (-2, 0), (-1, 1), unknown),
+            ("sin(1/x)=y;sin(x^3+1)=0", (-1.1, 0), (-1.1, 0), (-1, 1), present),
+            ("sin(1/x)=y;tan(x^3)=0", (1.1, 1.2), (1.1, 1.2), (-1, 1), absent),
         ):
             with self.subTest(source=source, domain=domain, inward=inward, target=target):
                 r = ProgressiveRenderer(

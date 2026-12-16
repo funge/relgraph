@@ -32,6 +32,7 @@ from relgraph_render._engine.intervals.core import (
     _fraction_interval,
     _fraction_lower_float,
     _fraction_upper_float,
+    _pow_interval,
     _rational_root_interval,
 )
 from relgraph_render._engine.intervals.kernel import _CBoolInterval, _CInterval
@@ -57,8 +58,9 @@ class _PeriodicGuard:
     offset: Fraction
     function: str
     comparison: str
-    # When set, scale and offset act on (input + shift)².
-    shift: Fraction | None = None
+    # Phase = scale * (input + shift)^degree + offset.
+    degree: int = 1
+    shift: Fraction = Fraction(0)
 
     @property
     def parity(self) -> int:
@@ -289,9 +291,40 @@ def _zero_comparison(guard: _Relation) -> tuple[str, ast.expr | None]:
     return op, node
 
 
+def _shifted_power_phase(
+    node: ast.expr, axis: Literal["x", "y"]
+) -> tuple[int, Fraction, Fraction, Fraction] | None:
+    """Recognize only a*(t+s)^n+d, including expanded and factored forms."""
+    polynomial = _exact_polynomial_form(node)
+    if not polynomial:
+        return None
+    coefficients = {}
+    for xp, yp, coefficient in polynomial:
+        degree, other = (xp, yp) if axis == "x" else (yp, xp)
+        if other or degree > 8:
+            return None
+        coefficients[degree] = coefficient
+    n = max(coefficients)
+    if n < 2:
+        return None
+    scale = coefficients[n]
+    shift = coefficients.get(n - 1, Fraction(0)) / (n * scale)
+    if not _bounded_coefficients(scale, shift):
+        return None
+    # Each lower coefficient follows from the preceding binomial term.
+    # The constant is free. All other terms, even absent ones, must match.
+    term = scale
+    for k in range(n, 0, -1):
+        if coefficients.get(k, 0) != term:
+            return None
+        term = term * shift * k / (n - k + 1)
+    offset = coefficients.get(0, Fraction(0)) - term
+    return (n, scale, shift, offset) if _bounded_coefficients(offset) else None
+
+
 def _periodic_guards(plan: _GuardedExplicitPlan) -> tuple[_PeriodicGuard, ...]:
     signs = []
-    quadratic = None
+    power = None
     for guard in plan.guards:
         if guard.exact_linear_residual is not None or guard.operator not in (
             "=",
@@ -311,18 +344,13 @@ def _periodic_guards(plan: _GuardedExplicitPlan) -> tuple[_PeriodicGuard, ...]:
             continue
         affine = _exact_linear_form(node.args[0])
         if affine is None:
-            if op not in ("=", "==") or quadratic is not None:
-                continue
-            coefficients = _quadratic_coefficients(
-                _exact_polynomial_form(node.args[0]), plan.input_axis
-            )
-            if coefficients is None or not coefficients[0]:
-                continue
-            a, b, c = coefficients
-            shift = b / (2 * a)
-            offset = c - a * shift * shift
-            if _bounded_coefficients(a, shift, offset):
-                quadratic = _PeriodicGuard(guard, a, offset, node.func.id, op, shift)
+            if op in ("=", "==") and power is None:
+                phase = _shifted_power_phase(node.args[0], plan.input_axis)
+                if phase is not None:
+                    n, scale, shift, offset = phase
+                    power = _PeriodicGuard(
+                        guard, scale, offset, node.func.id, op, n, shift
+                    )
             continue
         offset, cx, cy = affine
         scale, other = (cx, cy) if plan.input_axis == "x" else (cy, cx)
@@ -332,7 +360,7 @@ def _periodic_guards(plan: _GuardedExplicitPlan) -> tuple[_PeriodicGuard, ...]:
             if candidate.equality:
                 return (candidate,)
             signs.append(candidate)
-    return (quadratic,) if quadratic is not None else tuple(signs)
+    return (power,) if power is not None else tuple(signs)
 
 
 def _guard_cover(guard: _Relation, axis: Literal["x", "y"]) -> _InputCover | None:
@@ -510,18 +538,27 @@ def _guarded_restriction_state(
         return Ternary.UNDECIDED
     domain, output = (x, y) if plan.input_axis == "x" else (y, x)
     zero = plan.periodic_guards[0]
-    if zero.shift is not None:
-        # Tupper §§3.2.14–15. Isolate a target in the squared coordinate.
-        # A clipped square root would not prove that a real root exists.
-        magnitude = ops.abs(ops.add(domain, _fraction_interval(zero.shift, ops)))
-        square = _periodic_cover(zero, ops.mul(magnitude, magnitude), ops)
-        if square is None:
+    if zero.degree > 1:
+        # Tupper §§3.2.13–15. Isolate one periodic target in the powered
+        # coordinate. A clipped even root would not prove existence.
+        shifted = ops.add(domain, _fraction_interval(zero.shift, ops))
+        if not (math.isfinite(shifted.lo) and math.isfinite(shifted.hi)):
             return Ternary.UNDECIDED
-        if ops.is_empty(square):
+        if zero.degree == 2:
+            magnitude = ops.abs(shifted)
+            powered = ops.mul(magnitude, magnitude)
+        else:
+            powered = _pow_interval(shifted, zero.degree, ops)
+        if not (math.isfinite(powered.lo) and math.isfinite(powered.hi)):
+            return Ternary.UNDECIDED
+        target = _periodic_cover(zero, powered, ops)
+        if target is None:
+            return Ternary.UNDECIDED
+        if ops.is_empty(target):
             return Ternary.ABSENT
-        if square.lo < 0:
+        if zero.degree % 2 == 0 and target.lo < 0:
             return Ternary.UNDECIDED
-        roots = _square_preimages(square, zero.shift, ops)
+        roots = _power_preimages(target, zero.degree, Fraction(1), zero.shift, ops)
         if roots is None:
             return Ternary.UNDECIDED
         state = Ternary.ABSENT
@@ -713,23 +750,28 @@ def _polynomial_preimage(
     square = _undo_affine(output, a, c - a * shift * shift, ops)
     if square is None:
         return None
-    return _square_preimages(square, shift, ops)
+    return _power_preimages(square, 2, Fraction(1), shift, ops)
 
 
-def _square_preimages(
-    square: _CInterval, shift: Fraction, ops: _IntervalOps
+def _power_preimages(
+    output: _CInterval, degree: int, scale: Fraction, offset: Fraction, ops: _IntervalOps
 ) -> tuple[_CInterval, ...] | None:
-    """Enclose both solutions of (t + shift)² in the supplied interval."""
-    if square.hi < 0:
+    """Cover every input with (scale*t + offset)^degree in output."""
+    if degree % 2 == 0 and output.hi < 0:
         return ()
-    root = ops.sqrt(square)
-    positive = _undo_affine(root, Fraction(1), shift, ops)
-    if positive is not None and root.hi == 0:
-        return (positive,)
-    negative = _undo_affine(ops.neg(root), Fraction(1), shift, ops)
-    if positive is None or negative is None:
+    if degree == 2:
+        root = ops.sqrt(output)
+    elif degree == 3:
+        root = ops.cbrt(output)
+    else:
+        root = _rational_root_interval(output, degree, ops)
+    first = _undo_affine(root, scale, offset, ops)
+    if first is None:
         return None
-    return positive, negative
+    if degree % 2 or root.hi == 0:
+        return (first,)
+    second = _undo_affine(ops.neg(root), scale, offset, ops)
+    return None if second is None else (first, second)
 
 
 def _call_preimage(
@@ -798,20 +840,12 @@ def _guarded_preimage(
     scale, other = (a, b) if plan.input_axis == "x" else (b, a)
     if other or not scale:
         return None
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-        bands = _call_preimage(node.func.id, scale, offset, domain, output, ops)
-        if bands is None:
-            return None
-    else:
-        assert degree is not None
-        if degree % 2 == 0 and output.hi < 0:
-            return ()
-        root = (
-            ops.cbrt(output)
-            if degree == 3
-            else _rational_root_interval(output, degree, ops)
-        )
-        bands = (root,) if degree % 2 else (root, ops.neg(root))
+    if degree is not None:
+        return _power_preimages(output, degree, scale, offset, ops)
+    assert isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    bands = _call_preimage(node.func.id, scale, offset, domain, output, ops)
+    if bands is None:
+        return None
     cover = []
     for band in bands:
         part = _undo_affine(band, scale, offset, ops)
