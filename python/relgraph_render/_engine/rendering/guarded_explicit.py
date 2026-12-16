@@ -57,6 +57,8 @@ class _PeriodicGuard:
     offset: Fraction
     function: str
     comparison: str
+    # When set, scale and offset act on (input + shift)².
+    shift: Fraction | None = None
 
     @property
     def parity(self) -> int:
@@ -289,6 +291,7 @@ def _zero_comparison(guard: _Relation) -> tuple[str, ast.expr | None]:
 
 def _periodic_guards(plan: _GuardedExplicitPlan) -> tuple[_PeriodicGuard, ...]:
     signs = []
+    quadratic = None
     for guard in plan.guards:
         if guard.exact_linear_residual is not None or guard.operator not in (
             "=",
@@ -308,6 +311,18 @@ def _periodic_guards(plan: _GuardedExplicitPlan) -> tuple[_PeriodicGuard, ...]:
             continue
         affine = _exact_linear_form(node.args[0])
         if affine is None:
+            if op not in ("=", "==") or quadratic is not None:
+                continue
+            coefficients = _quadratic_coefficients(
+                _exact_polynomial_form(node.args[0]), plan.input_axis
+            )
+            if coefficients is None or not coefficients[0]:
+                continue
+            a, b, c = coefficients
+            shift = b / (2 * a)
+            offset = c - a * shift * shift
+            if _bounded_coefficients(a, shift, offset):
+                quadratic = _PeriodicGuard(guard, a, offset, node.func.id, op, shift)
             continue
         offset, cx, cy = affine
         scale, other = (cx, cy) if plan.input_axis == "x" else (cy, cx)
@@ -317,7 +332,7 @@ def _periodic_guards(plan: _GuardedExplicitPlan) -> tuple[_PeriodicGuard, ...]:
             if candidate.equality:
                 return (candidate,)
             signs.append(candidate)
-    return tuple(signs)
+    return (quadratic,) if quadratic is not None else tuple(signs)
 
 
 def _guard_cover(guard: _Relation, axis: Literal["x", "y"]) -> _InputCover | None:
@@ -494,6 +509,34 @@ def _guarded_restriction_state(
     if not plan.periodic_guards:
         return Ternary.UNDECIDED
     domain, output = (x, y) if plan.input_axis == "x" else (y, x)
+    zero = plan.periodic_guards[0]
+    if zero.shift is not None:
+        # Tupper §§3.2.14–15. Isolate a target in the squared coordinate.
+        # A clipped square root would not prove that a real root exists.
+        magnitude = ops.abs(ops.add(domain, _fraction_interval(zero.shift, ops)))
+        square = _periodic_cover(zero, ops.mul(magnitude, magnitude), ops)
+        if square is None:
+            return Ternary.UNDECIDED
+        if ops.is_empty(square):
+            return Ternary.ABSENT
+        if square.lo < 0:
+            return Ternary.UNDECIDED
+        roots = _square_preimages(square, zero.shift, ops)
+        if roots is None:
+            return Ternary.UNDECIDED
+        state = Ternary.ABSENT
+        for root in roots:
+            if root.hi < domain.lo or domain.hi < root.lo:
+                continue
+            result = _guarded_cover_state(
+                plan, root, output, ops, witness_x, witness_y
+            )
+            if result == Ternary.PRESENT:
+                return result
+            if result == Ternary.UNDECIDED:
+                state = result
+        return state
+
     # A single forced zero keeps its full bracket. Otherwise intersect
     # all necessary sign intervals, each derived on the same outer box.
     cover = None
@@ -505,7 +548,18 @@ def _guarded_restriction_state(
                 return Ternary.ABSENT
     if cover is None:
         return Ternary.UNDECIDED
-    gx, gy = (cover, y) if plan.input_axis == "x" else (x, cover)
+    return _guarded_cover_state(plan, cover, output, ops, witness_x, witness_y)
+
+
+def _guarded_cover_state(
+    plan: _GuardedExplicitPlan,
+    cover: _CInterval,
+    output: _CInterval,
+    ops: _IntervalOps,
+    witness_x: _CInterval | None,
+    witness_y: _CInterval | None,
+) -> Ternary:
+    gx, gy = (cover, output) if plan.input_axis == "x" else (output, cover)
     result = _eval_expr_set(plan.expression, gx, gy, ops)
     if _bool_is_false(result.defined):
         return Ternary.ABSENT
@@ -620,16 +674,20 @@ def _guard_truth(
     )
 
 
+def _bounded_coefficients(*values: Fraction) -> bool:
+    return all(
+        max(q.numerator.bit_length(), q.denominator.bit_length()) <= _MAX_BITS
+        for q in values
+    )
+
+
 def _undo_affine(
     interval: _CInterval, scale: Fraction, offset: Fraction, ops: _IntervalOps
 ) -> _CInterval | None:
     """Outward preimage of scale*t + offset, including negative scales."""
     if not scale or not (math.isfinite(interval.lo) and math.isfinite(interval.hi)):
         return None
-    if any(
-        max(q.numerator.bit_length(), q.denominator.bit_length()) > _MAX_BITS
-        for q in (scale, offset)
-    ):
+    if not _bounded_coefficients(scale, offset):
         return None
     endpoints = [(Fraction(t) - offset) / scale for t in (interval.lo, interval.hi)]
     return ops.make(
@@ -655,10 +713,19 @@ def _polynomial_preimage(
     square = _undo_affine(output, a, c - a * shift * shift, ops)
     if square is None:
         return None
+    return _square_preimages(square, shift, ops)
+
+
+def _square_preimages(
+    square: _CInterval, shift: Fraction, ops: _IntervalOps
+) -> tuple[_CInterval, ...] | None:
+    """Enclose both solutions of (t + shift)² in the supplied interval."""
     if square.hi < 0:
         return ()
     root = ops.sqrt(square)
     positive = _undo_affine(root, Fraction(1), shift, ops)
+    if positive is not None and root.hi == 0:
+        return (positive,)
     negative = _undo_affine(ops.neg(root), Fraction(1), shift, ops)
     if positive is None or negative is None:
         return None

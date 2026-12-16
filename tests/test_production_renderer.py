@@ -504,6 +504,9 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             "sin(1/x)=y;sin(x)=0",
             "sin(1/x)=y;sin(x)<=0;sin(x)>=0",
             "sin(1/x)=y;sin(x)>=0;sin(x)<=0",
+            "sin(1/x)=y;sin(x*x/2)=0",
+            "sin(1/(x*x-1))=y;sin(x*x-1)=0",
+            "sin(1/(x-1))=y;sin(0.1*x*x-0.2*x+0.1)=0",
             "sin(1/x)=y;tan(x)=0",
             "cos(1/y)=x;0=sin(y)",
             "sin(1/x)=y;x^4=0",
@@ -543,6 +546,7 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
             ("sin(1/x)=y;x*x=0", (0, 1 / 32), False),
             ("sin(1/x)=y;sin(x)<=0", (0, 1 / 32), False),
             ("x=cos(1/y);0<=tan(y)", (-1 / 32, 0), True),
+            ("sin(1/x)=y;sin(x*x/2)=0", (0, 1 / 32), False),
             ("sin(1/x)=y;sin(x)=0", (0, 1 / 32), False),
             ("sin(1/x)=y;x^4=0", (0, 1 / 32), False),
             ("x=cos(1/y);abs(y)=0", (0, 1 / 32), True),
@@ -712,6 +716,10 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
 
     def test_periodic_guard_witness_and_replay_keep_the_exact_root(self):
         for source, bounds in (
+            ("sin(1/x)=y;sin(x*x)=0", (1.7, 1.8, 0.5, 0.6)),
+            ("sin(1/x)=y;cos(-x^2)=0", (-1.3, -1.2, -0.8, -0.7)),
+            ("x=cos(1/y);tan(y*y)=0", (0.8, 0.9, -1.8, -1.7)),
+            ("sin(1/(x-1))=y;sin(x*x-1)=0", (-2, 2, -1, 1)),
             ("sin(1/x)=y;sin(x)=0", (3, 3.25, 0.30, 0.32)),
             ("sin(1/x)=y;0=cos(x)", (1.5, 1.6, 0.58, 0.61)),
             ("x=cos(1/y);tan(y)=0", (0.94, 0.96, -3.25, -3)),
@@ -851,10 +859,54 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
         self.assertIsNone(cover("tan(x)<=0", 0, pole))
         self.assertIsNone(cover("tan(x)>=0", -pole, 0))
 
-    def test_nonaffine_phase_keeps_original_singleton_fallback(self):
-        # Here sin(x*x/2)=0 isolates the pole with a non-affine phase.
+    def test_quadratic_phase_checks_both_preimages_before_exclusion(self):
+        from relgraph_render._engine.rendering.guarded_explicit import (
+            _guarded_restriction_state,
+        )
+
+        # At +1 the equation is undefined. At -1 it has a valid value.
+        pair = "sin(1/(x-1))=y;sin(x*x-1)=0"
+        lo = math.sqrt(math.pi)
+        hi = math.nextafter(lo, math.inf)
+        present, absent, unknown = Ternary.PRESENT, Ternary.ABSENT, Ternary.UNDECIDED
+        for source, domain, inward, target, expected in (
+            (pair, (-2, 2), (-2, 2), (-1, 1), present),
+            (pair, (-2, 2), (0, 2), (-1, 1), unknown),
+            (pair, (-2, 2), (-2, 2), (0, 1), absent),
+            (pair + ";x>0", (-2, 2), (-2, 2), (-1, 1), unknown),
+            (pair + ";1/(x+1)>0", (-2, 2), (-2, 2), (-1, 1), unknown),
+            ("x*x=y;sin(x*x)=0", (-1, 1), (-1, 1), (0, 1), present),
+            ("x*x=y;sin(x*x+1e-400)=0", (-1, 1), (-1, 1), (0, 1), unknown),
+            ("sin(1/x)=y;sin(x*x)=0", (-2, 2), (-2, 2), (-1, 1), unknown),
+            ("sin(1/x)=y;sin(x*x)=0", (1, 2), (1, lo), (0, 1), unknown),
+            ("sin(1/x)=y;sin(x*x)=0", (1, 2), (hi, 2), (0, 1), unknown),
+            ("sin(1/x)=y;sin(x*x)=0", (1, 2), (1, 2), (0, 1), present),
+            ("sin(1/x)=y;tan(x*x)=0", (1.2, 1.3), (1.2, 1.3), (-1, 1), absent),
+            ("sin(1/x)=y;sin(x*x+0/x)=0", (-1, 1), (-1, 1), (-1, 1), unknown),
+            ("sin(1/x)=y;sin(x*x+y)=0", (-1, 1), (-1, 1), (-1, 1), unknown),
+            ("sin(1/x)=y;sin(x^3)=0", (-1, 1), (-1, 1), (-1, 1), unknown),
+        ):
+            with self.subTest(source=source, domain=domain, inward=inward, target=target):
+                r = ProgressiveRenderer(
+                    source,
+                    bounds=(-2, 2, -1, 1),
+                    width=1,
+                    height=1,
+                    preview=True,
+                    library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                )
+                x, y = r.ops.make(*domain), r.ops.make(*target)
+                self.assertEqual(
+                    _guarded_restriction_state(
+                        r._guarded_pixel_plan, x, y, r.ops, r.ops.make(*inward), y
+                    ),
+                    expected,
+                )
+
+    def test_nonpolynomial_phase_keeps_original_singleton_fallback(self):
+        # Here sin(atan(x))=0 isolates the pole with a nonpolynomial phase.
         r = ProgressiveRenderer(
-            "sin(1/x)=y;sin(x*x/2)=0",
+            "sin(1/x)=y;sin(atan(x))=0",
             bounds=(0, 1 / 32, 1, 1.125),
             width=1,
             height=1,
@@ -1032,7 +1084,7 @@ class ExplicitEqualityOrderTests(unittest.TestCase):
         # The only allowed input is undefined. A partial cover cannot paint
         # or crop the original region before the joint proofs run.
         r = ProgressiveRenderer(
-            "sin(1/x)=y;sin(x*x/2)=0",
+            "sin(1/x)=y;sin(atan(x))=0",
             bounds=(-2, 2, -2, 2),
             width=4,
             height=4,
