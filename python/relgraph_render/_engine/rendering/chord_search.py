@@ -10,12 +10,14 @@ from fractions import Fraction
 from math import ceil, floor, isfinite, nextafter
 
 from ..evaluation.context import _EvalResult, _IntervalOps
-from ..formulas.model import _Relation
+from ..formulas.model import _Formula, _Relation
 from ..intervals.core import _bool_is_true
 from ..proofs.lattice import _GCDAffinePointPlan
 from ..proofs.relation_policy import _relation_sample_satisfies
 from ..proofs.residuals import _relation_residual
 from ..proofs.sign_change import _sample_residual_sign
+from ..proofs.witnesses import _formula_point_sample_satisfies
+from ...traversal import _Region
 
 _STRIDE = 8
 
@@ -173,3 +175,27 @@ def _alternate_probes(
             continue
         pending.append(stream)
         yield pixel
+
+
+def _inequality_probes(
+    formula: _Formula,
+    ops: _IntervalOps,
+    leaves: list[_Region],
+    x_edges: tuple[tuple[float, float], ...],
+    y_edges: tuple[tuple[float, float], ...],
+) -> Iterator[tuple[int, int] | None]:
+    """One contained sample per selected leaf. A miss proves nothing."""
+    count = min(1024, len(leaves))
+    for i in range(count):
+        tile = leaves[(2 * i + 1) * len(leaves) // (2 * count)]
+        # Vary the position to avoid sampling a periodic pattern at one phase.
+        width = tile.x1 - tile.x0
+        x = tile.x0 + i % width
+        y = tile.y0 + (i // width) % (tile.y1 - tile.y0)
+        a, b = x_edges[x][1], x_edges[x + 1][0]
+        c, d = y_edges[y][1], y_edges[y + 1][0]
+        u, v = a / 2 + b / 2, c / 2 + d / 2
+        if a < u < b and c < v < d and _formula_point_sample_satisfies(formula, ops, u, v):
+            yield x, y
+        else:
+            yield None

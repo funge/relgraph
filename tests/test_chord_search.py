@@ -217,3 +217,66 @@ class ChordSearchTests(unittest.TestCase):
             actual = self.advance(r, 4096)
             self.assertEqual(r._foreground_steps, 0 if trace else w*h//16)
             self.assertEqual(bytes(actual.data), expected)
+
+    def test_deferred_union_points_respect_guards_on_an_odd_grid(self):
+        w, h = 73, 67
+        r = self.renderer(
+            "sin(30*x+cos(y))>0.5;sqrt(y)>0 or sin(30*x+cos(y))<-0.5;atan2(y,x)<0",
+            w, h,
+        )
+        before = self.advance(r, 4096)
+        self.assertEqual(set(before.data), {2})
+        leaves = list(r._preview_deferred)
+        original = list(r._pending_regions)
+        r.request_refinement()
+        self.assertEqual(r._preview_deferred, [])
+        self.advance(r, 0)
+        self.assertEqual(r._foreground_steps, 0)
+        for step in range(1, 65):
+            data = self.advance(r, 1).data
+            self.assertEqual(r._foreground_steps, step)
+            self.assertLessEqual(data.count(1), step)
+        self.assertEqual(list(r._pending_regions), original)
+        self.assertNotIn(0, data)
+        owners = set()
+        for i, value in enumerate(data):
+            if value != 1:
+                continue
+            row, col = divmod(i, w)
+            owner, = [j for j, t in enumerate(leaves)
+                      if t.x0 <= col < t.x1 and t.y0 <= row < t.y1]
+            self.assertNotIn(owner, owners)
+            owners.add(owner)
+            x, y = -2 + (4*col + 2)/w, -2 + (4*row + 2)/h
+            z = math.sin(30*x + math.cos(y))
+            self.assertTrue((z > 0.5 and y > 0) or (z < -0.5 and y < 0))
+        self.assertTrue(owners)
+
+    def test_disjoint_inequalities_stop_after_misses_without_painting(self):
+        r = self.renderer(
+            "sin(30*x+cos(y))>0.5;sin(30*x+cos(y))<-0.5 or "
+            "cos(30*y+sin(x))>0.5;cos(30*y+sin(x))<-0.5",
+            73, 67,
+        )
+        self.advance(r, 4096)
+        self.assertGreater(len(r._preview_deferred), 64)
+        r.request_refinement()
+        self.assertEqual(set(self.advance(r, 64).data), {2})
+        self.assertEqual(r._foreground_steps, 64)
+        self.assertIsNone(r._foreground_search)
+        self.assertTrue(r._pending_regions)
+
+    def test_union_points_require_finished_blank_preview_and_no_early_scan(self):
+        source = "sin(30*x+cos(y))>0.5;y>0 or sin(30*x+cos(y))<-0.5;y<0"
+        for f, budget, trace in (
+            (source, 180, False),
+            (source, 4096, True),
+            ("sin(30*x+cos(y))>0.5 or y>0", 4096, False),
+            ("sin(30*x)>0.5;y>0 or sin(30*x)<-0.5;y<0", 4096, False),
+        ):
+            with self.subTest(f=f, budget=budget, trace=trace):
+                r = self.renderer(f, 73, 67, record_classification_boxes=trace)
+                self.advance(r, budget)
+                self.assertGreaterEqual(len(r._preview_deferred), 64)
+                r.request_refinement()
+                self.assertIsNone(r._foreground_search)

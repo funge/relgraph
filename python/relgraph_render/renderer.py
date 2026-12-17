@@ -47,6 +47,7 @@ from relgraph_render._engine.rendering.chord_search import (
     _alternate_probes,
     _chord_probes,
     _gcd_probes,
+    _inequality_probes,
 )
 from relgraph_render._engine.rendering.explicit_columns import _ExplicitColumn
 from relgraph_render._engine.evaluation.context import _IntervalOps
@@ -59,7 +60,10 @@ from relgraph_render._engine.rendering.geometry import (
     _exact_closed_pixel_bounds,
     _exact_closed_region_bounds,
 )
-from relgraph_render._engine.formulas.lattice import _joint_point_formula_eligible
+from relgraph_render._engine.formulas.lattice import (
+    _joint_point_formula_eligible,
+    _point_relations_resources,
+)
 from relgraph_render._engine.proofs.lattice import (
     _JointPointSearchResult,
     _joint_point_lattice_witness,
@@ -613,6 +617,7 @@ class ProgressiveRenderer:
         self._foreground_since_regular = 0
         self._foreground_limit = 16000
         self._foreground_sample = 2048
+        self._preview_union_points = False
         branches = self.formula.alternatives
         if (
             preview
@@ -629,13 +634,12 @@ class ProgressiveRenderer:
                 or self._relation_union_pending
             )
             and 1 <= len(branches) <= 8
-            and all(len(branch) == 1 for branch in branches)
         ):
-            relation = branches[0][0]
             if (
                 len(branches) == 1
+                and len(branches[0]) == 1
                 and region_lookahead
-                and relation.operator in ("<", ">")
+                and branches[0][0].operator in ("<", ">")
                 and self._guarded_pixel_plan is None
                 and not self._gcd_primitive_ray_raster_pending
             ):
@@ -644,11 +648,26 @@ class ProgressiveRenderer:
                     self._foreground_limit = min(2048, width * height // 16)
                     self._foreground_sample = 64
                     self._foreground_search = _gcd_probes(
-                        relation, self._gcd_point_plan, self.ops, self._x_edges, self._y_edges
+                        branches[0][0], self._gcd_point_plan, self.ops, self._x_edges, self._y_edges
                     )
+            elif (
+                len(branches) > 1
+                and region_lookahead
+                # Earlier paints would block the ordinary 16-cell scan.
+                # Composite phases already decline that path.
+                and self.formula.composite_periodic_phases
+                and not self.formula.shared_floor_sites
+                and self._guarded_pixel_plan is None
+                and not self._gcd_primitive_ray_raster_pending
+                and sum(map(len, branches)) <= 4
+                and all(t.operator in ("<", ">", "<=", ">=") for t in self.formula.constraints)
+            ):
+                self._preview_union_points = True
             elif (len(branches) == 1 or not self.formula.shared_floor_sites) and all(
-                term.operator in ("=", "==") and term.composite_periodic_phases
-                for (term,) in branches
+                len(branch) == 1
+                and branch[0].operator in ("=", "==")
+                and branch[0].composite_periodic_phases
+                for branch in branches
             ):
                 streams = [
                     _chord_probes(term, self.ops, self._x_edges, self._y_edges)
@@ -1253,8 +1272,19 @@ class ProgressiveRenderer:
 
     def request_refinement(self) -> None:
         if self._render_phase in {"preview", "preview_ready"}:
+            if (
+                self._preview_union_points
+                and self._render_phase == "preview_ready"
+                and not self._pixel_counts[Ternary.PRESENT]
+                and len(self._preview_deferred) >= 64
+                and _point_relations_resources(self.formula.constraints, max_nodes=384)
+            ):
+                self._foreground_sample = 64
+                self._foreground_search = _inequality_probes(
+                    self.formula, self.ops, self._preview_deferred, self._x_edges, self._y_edges
+                )
             self._preview_pending.clear()
-            self._preview_deferred.clear()
+            self._preview_deferred = []
             self._render_phase = "refine"
 
     def _refine_preview(self, max_regions: int, seconds: float) -> Raster:
