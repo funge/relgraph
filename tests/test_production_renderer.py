@@ -102,6 +102,56 @@ class PreviewCutTests(unittest.TestCase):
             with self.subTest(source=source, options=options):
                 self.assertIsNone(self.renderer(source, **options)._preview_cut_depth)
 
+    def test_guarded_angles_reuse_only_completed_coarse_cuts(self):
+        equation = "sin(4*atan2(y,x))=cos(7*atan2(y,x))"
+        guard = ";x*x+y*y>0"
+        r = self.renderer(equation + guard)
+        self.advance(r, 6)
+        self.assertEqual(r._preview_cut_depth, 2)
+        r.request_refinement()
+        with patch.object(r, "_classify_box", wraps=r._classify_box) as classify:
+            before = r._region_subdivisions
+            self.advance(r, 5)
+            self.assertEqual(classify.call_count, 1)
+            self.assertEqual(r._region_subdivisions, before + 5)
+            self.assertEqual(set(r.snapshot().data), {Ternary.UNDECIDED})
+        for source in (
+            equation,
+            equation + guard * 8,
+            equation + guard + " or y=0",
+            "sin(4*atan2(y,x))=cos(7*atan2(x,y))" + guard,
+        ):
+            with self.subTest(source=source):
+                self.assertIsNone(self.renderer(source)._preview_cut_depth)
+
+    def test_guarded_angle_cut_preserves_partial_domain_and_uncertainty(self):
+        # Every width spans over a period, and the sine roots are nonzero.
+        # The first two columns fail sqrt's guard. Column 2 straddles it.
+        source = "atan2(y,x)+sin(100*x)=atan2(y,x)+0.25;sqrt(x+0.8)>0"
+        masks = []
+        for trace in (False, True):
+            r = self.renderer(source, width=29, height=23, record_classification_boxes=trace)
+            self.advance(r, 128)
+            self.assertEqual(r._preview_cut_depth, None if trace else 2)
+            r.request_refinement()
+            for _ in range(64):
+                if r.complete:
+                    break
+                self.advance(r, 256)
+            self.assertTrue(r.complete)
+            masks.append(bytes(r.snapshot().data))
+        self.assertEqual(masks[0], masks[1])
+        self.assertIn(Ternary.PRESENT, masks[0])
+        for i, value in enumerate(masks[0]):
+            if i % 29 < 2:
+                self.assertEqual(value, Ternary.ABSENT)
+            elif i % 29 == 2:
+                # On the defined part, -80 < 100*x <= -2300/29.
+                # Sine decreases from 0.99 to 0.69, safely above 0.25.
+                self.assertNotEqual(value, Ternary.PRESENT)
+            else:
+                self.assertNotEqual(value, Ternary.ABSENT)
+
     def test_partial_domains_and_branch_cuts_match_traced_rich_pass(self):
         for source in (
             "sin(100*x)<sqrt(cos(100*y))",

@@ -653,6 +653,18 @@ class ProgressiveRenderer:
                         branches[0][0], self._gcd_point_plan, self.ops, self._x_edges, self._y_edges
                     )
             elif (
+                region_lookahead
+                and len(branches) == 1
+                and 2 <= len(branches[0]) <= 8
+                and self._guarded_pixel_plan is None
+                and any(
+                    term.operator in ("=", "==") and term.repeats_angular_expression
+                    for term in branches[0]
+                )
+            ):
+                # Repeated angles predict costly rechecks, never continuity.
+                self._preview_cut_depth = 0
+            elif (
                 len(branches) > 1
                 and region_lookahead
                 # Earlier paints would block the ordinary 16-cell scan.
