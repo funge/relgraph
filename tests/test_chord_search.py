@@ -218,6 +218,88 @@ class ChordSearchTests(unittest.TestCase):
             self.assertEqual(r._foreground_steps, 0 if trace else w*h//16)
             self.assertEqual(bytes(actual.data), expected)
 
+    def test_guarded_chords_certify_the_exact_owner_after_preview_timeout(self):
+        # Equal angles cancel only on their common domain. Use exact
+        # roots x=k/2+1/12 or k/2+1/6 on an odd grid.
+        source = "atan2(y,x)+sin(4*pi*x)=atan2(y,x)+sqrt(3)/2;sqrt(x+2)=sqrt(x+2)"
+        r = self.renderer(source, 257, 257)
+        self.advance(r, 85)
+        self.assertEqual(r._render_phase, "preview")
+        self.assertFalse(r._preview_deferred)
+        self.assertIsNone(r._foreground_search)
+        r._preview_active_seconds = 1
+        self.advance(r, 1)
+        self.assertEqual(r._render_phase, "preview_ready")
+        self.assertFalse(r._preview_deferred)
+        r.request_refinement()
+        before = bytes(r.snapshot().data)
+        after = self.advance(r, 512)
+        self.assertIsNone(r._foreground_search)
+        self.assertEqual(r._foreground_steps, 512)
+        self.assertGreater(r._foreground_witnesses, 0)
+        for i, (a, b) in enumerate(zip(before, after.data, strict=True)):
+            if a == b:
+                continue
+            self.assertEqual((a, b), (2, 1))
+            x = i % 257
+            self.assertTrue(any(
+                -2 + Fraction(4*x, 257) < Fraction(k, 2) + root < -2 + Fraction(4*(x+1), 257)
+                for k in range(-4, 4) for root in (Fraction(1, 12), Fraction(1, 6))
+            ))
+
+    def test_guarded_chords_do_not_bridge_domains_or_borrow_guards(self):
+        angle = "atan2(y,x)"
+        base = f"{angle}+x={angle}+1/3"
+        for expression in (
+            base + ";x<1/3",
+            base + ";sqrt(-x)=sqrt(-x)",
+            base + ";x=1/2",
+            f"{angle}+1/(x-1/3)={angle};y<3",
+            f"{angle}+{angle}=0;x<0",
+            f"{angle}+floor(x-1/3)={angle}-1/2;y<3",
+            f"{angle}+gcd(floor(x-1/3),2)={angle}+1.5;y<3",
+        ):
+            with self.subTest(expression=expression):
+                r = self.renderer(expression, 33, 33)
+                t = r.formula.constraints[0]
+                self.assertFalse(any(p is not None for p in _chord_probes(
+                    t, r.ops, r._x_edges, r._y_edges, guarded=r.formula
+                )))
+
+    def test_guarded_chords_require_sparse_finished_preview_and_one_equation(self):
+        eq = "atan2(y,x)+sin(13*x)=atan2(y,x)+0.25"
+        for tail, budget, options in (
+            (";y<3", 1, {}),
+            (";x<0", 4096, {}),
+            (";y<3", 4096, {"record_classification_boxes": True}),
+            (";x=y", 4096, {}),
+        ):
+            with self.subTest(tail=tail, budget=budget, options=options):
+                r = self.renderer(eq + tail, 65, 65, **options)
+                self.advance(r, budget)
+                r.request_refinement()
+                self.assertIsNone(r._foreground_search)
+
+    def test_guarded_chords_yield_to_an_already_productive_preview(self):
+        eq = "atan2(y,x)+sin(31*x)=atan2(y,x)+0.25"
+        for edge, excluded in (("1.75", 1024), ("1.75001", 0)):
+            r = self.renderer(eq + ";x<" + edge, 128, 128)
+            self.assertEqual(bytes(self.advance(r, 4096).data).count(0), excluded)
+            r.request_refinement()
+            self.assertEqual(r._foreground_search is None, bool(excluded))
+            if not excluded:
+                self.assertEqual(r._foreground_limit, 256)
+
+    def test_guarded_chord_misses_return_control_without_painting(self):
+        r = self.renderer("atan2(y,x)+sin(31*x)=atan2(y,x)+0.25;sin(31*x)<0", 129, 129)
+        self.advance(r, 4096)
+        before = bytes(r.snapshot().data)
+        r.request_refinement()
+        self.assertIsNotNone(r._foreground_search)
+        self.assertEqual(bytes(self.advance(r, 64).data), before)
+        self.assertEqual(r._foreground_steps, 64)
+        self.assertIsNone(r._foreground_search)
+
     def test_two_sided_chords_check_original_residual_after_blank_preview(self):
         # Over [-2, 2]² the absolute value has a strictly negative operand.
         # The equation reduces to y=0.123, strictly inside row 33.

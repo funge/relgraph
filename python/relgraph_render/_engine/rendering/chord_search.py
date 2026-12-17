@@ -11,13 +11,17 @@ from fractions import Fraction
 from math import ceil, floor, isfinite, nextafter
 
 from ..evaluation.context import _EvalResult, _IntervalOps
-from ..formulas.model import _Formula, _Relation, _call_operand, _plain_trig_arithmetic
+from ..evaluation.functions.core import _eval_expr_set
+from ..formulas.lattice import _point_relations_node_budget
+from ..formulas.model import (
+    _Formula, _Relation, _ast_equivalent, _call_operand, _plain_trig_arithmetic,
+)
 from ..intervals.core import _bool_is_true
 from ..proofs.lattice import _GCDAffinePointPlan
 from ..proofs.relation_policy import _relation_sample_satisfies
 from ..proofs.residuals import _relation_residual
-from ..proofs.sign_change import _sample_residual_sign
-from ..proofs.witnesses import _formula_point_sample_satisfies
+from ..proofs.sign_change import _relation_has_strict_sign_change, _sample_residual_sign
+from ..proofs.witnesses import _formula_point_sample_satisfies, _formula_sign_change_relations
 from ...traversal import _Region
 
 _STRIDE = 8
@@ -51,11 +55,30 @@ def _two_sided_trig(relation: _Relation, ops: _IntervalOps) -> bool:
     return relation.abs_identity_argument() is None
 
 
+def _guarded_chord_equation(formula: _Formula) -> _Relation | None:
+    """Only one active equation. Reflexive equalities remain domain guards."""
+    if len(formula.alternatives) != 1:
+        return None
+    terms = formula.alternatives[0]
+    if not 2 <= len(terms) <= 8:
+        return None
+    if not _point_relations_node_budget(terms, max_nodes=3072):
+        return None
+    active = [
+        t for t in terms if t.operator in ("=", "==") and not _ast_equivalent(t.left, t.right)
+    ]
+    if len(active) != 1 or not active[0].repeats_angular_expression:
+        return None
+    return active[0]
+
+
 def _chord_probes(
     relation: _Relation,
     ops: _IntervalOps,
     x_edges: tuple[tuple[float, float], ...],
     y_edges: tuple[tuple[float, float], ...],
+    *,
+    guarded: _Formula | None = None,
 ) -> Generator[tuple[int, int] | None, None, None]:
     """Each yield charges one bounded probe, including cached point samples."""
     edges = (x_edges, y_edges)
@@ -113,11 +136,26 @@ def _chord_probes(
         a, b = nextafter(p, q), nextafter(q, p)
         if not (isfinite(a) and isfinite(b) and p < a < b < q):
             return
+        pixel = (lo, fixed) if axis == 0 else (fixed, lo)
+        if guarded is not None:
+            # Tupper §4.2.6: recheck the original sides on the inner chord.
+            # All guards must hold throughout the same connected segment.
+            u, center = ops.make(a, b), ops.point(v)
+            x, y = (u, center) if axis == 0 else (center, u)
+            allowed = _formula_sign_change_relations(guarded, x, y, ops, cheap=True)
+            yield None
+            if not any(term is relation for term in allowed):
+                return
+            lhs = _eval_expr_set(relation.left, x, y, ops)
+            yield None
+            rhs = _eval_expr_set(relation.right, x, y, ops)
+            yield None
+            yield pixel if _relation_has_strict_sign_change(relation, x, y, ops, lhs, rhs) else None
+            return
         left = yield from sign(axis, a, v)
         right = yield from sign(axis, b, v)
         if _opposite(left, right):
             proof = residual(axis, a, b, v)
-            pixel = (lo, fixed) if axis == 0 else (fixed, lo)
             yield pixel if proof.continuous and _bool_is_true(proof.defined) else None
 
     rows = [_midpoint_order(sizes[1]), _midpoint_order(sizes[0])]
@@ -129,10 +167,15 @@ def _chord_probes(
             fixed = next(rows[axis], None)
             if fixed is None:
                 continue
+            if guarded is not None:
+                # Offset the dyadic lines away from repeated tile boundaries.
+                length = sizes[1 - axis]
+                fixed = (fixed + length // 21) % length
             for segment in segment_orders[axis]:
                 lo = _STRIDE * segment
                 hi = min(lo + _STRIDE, sizes[axis])
-                yield from inspect(axis, fixed, lo, hi, (index + segment) % 8 == 0)
+                recover = guarded is None and (index + segment) % 8 == 0
+                yield from inspect(axis, fixed, lo, hi, recover)
 
 
 def _gcd_probes(

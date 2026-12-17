@@ -47,6 +47,7 @@ from relgraph_render._engine.rendering.chord_search import (
     _alternate_probes,
     _chord_probes,
     _gcd_probes,
+    _guarded_chord_equation,
     _inequality_probes,
     _two_sided_trig,
 )
@@ -1293,11 +1294,11 @@ class ProgressiveRenderer:
 
     def request_refinement(self) -> None:
         if self._render_phase in {"preview", "preview_ready"}:
-            if (
+            blank = (
                 self._render_phase == "preview_ready"
                 and not self._pixel_counts[Ternary.PRESENT]
-                and len(self._preview_deferred) >= 64
-            ):
+            )
+            if blank and len(self._preview_deferred) >= 64:
                 if self._preview_union_points and _point_relations_resources(
                     self.formula.constraints, max_nodes=384
                 ):
@@ -1311,6 +1312,24 @@ class ProgressiveRenderer:
                         self._foreground_search = _chord_probes(
                             relation, self.ops, self._x_edges, self._y_edges
                         )
+            # Costly guarded previews can time out before a single leaf
+            # is deferred. Their scan uses grid edges, not deferred tiles.
+            if (
+                blank
+                and self._preview_cut_depth is not None
+                and self._preview_classifications >= 64
+                and self.width * self.height >= 4096
+                # Leave ordinary progress alone once 1/16 of the grid is settled.
+                and self._pixel_counts[Ternary.UNDECIDED] * 16 > self.width * self.height * 15
+                and (equation := _guarded_chord_equation(self.formula)) is not None
+            ):
+                # Reserve the lead for stalled previews and charge at most
+                # one quantum per 8x8 tile, even on small rasters.
+                self._foreground_limit = min(512, self.width * self.height // 64)
+                self._foreground_sample = 64
+                self._foreground_search = _chord_probes(
+                    equation, self.ops, self._x_edges, self._y_edges, guarded=self.formula
+                )
             self._preview_pending.clear()
             self._preview_deferred = []
             self._render_phase = "refine"

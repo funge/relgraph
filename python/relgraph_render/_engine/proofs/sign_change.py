@@ -91,7 +91,7 @@ def _relation_has_strict_sign_change(
     left: _EvalSet,
     right: _EvalSet,
 ) -> bool:
-    """Certify mixed equality truth, never universal truth or pixel presence."""
+    """Certify a root and a nonroot. Callers own guards and pixel containment."""
     if relation.operator not in {"=", "=="} or ops._eval_set_scope is not None:
         return False
     if not _finite_nonempty_coordinates(x, y):
