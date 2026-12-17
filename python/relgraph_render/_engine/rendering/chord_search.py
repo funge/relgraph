@@ -1,15 +1,19 @@
 # Copyright (c) 2026 John Funge
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Bounded scanline proposals; only an owned continuous chord can paint."""
+"""Bounded scanline proposals; only a contained point or continuous chord can paint."""
 
+from bisect import bisect_left
 from collections import deque
 from collections.abc import Generator, Iterator
 from functools import lru_cache
-from math import isfinite, nextafter
+from fractions import Fraction
+from math import ceil, floor, isfinite, nextafter
 
 from ..evaluation.context import _EvalResult, _IntervalOps
 from ..formulas.model import _Relation
 from ..intervals.core import _bool_is_true
+from ..proofs.lattice import _GCDAffinePointPlan
+from ..proofs.relation_policy import _relation_sample_satisfies
 from ..proofs.residuals import _relation_residual
 from ..proofs.sign_change import _sample_residual_sign
 
@@ -114,3 +118,58 @@ def _chord_probes(
                 lo = _STRIDE * segment
                 hi = min(lo + _STRIDE, sizes[axis])
                 yield from inspect(axis, fixed, lo, hi, (index + segment) % 8 == 0)
+
+
+def _gcd_probes(
+    relation: _Relation,
+    plan: _GCDAffinePointPlan,
+    ops: _IntervalOps,
+    x_edges: tuple[tuple[float, float], ...],
+    y_edges: tuple[tuple[float, float], ...],
+) -> Iterator[tuple[int, int] | None]:
+    """Try A = k Q/4 on spread-out scanlines. Only the actual point is proof."""
+    c, a, b, unit = plan
+    vertical = abs(b) > abs(a)
+    moving, fixed = (y_edges, x_edges) if vertical else (x_edges, y_edges)
+    slope, cross = (b, a) if vertical else (a, b)
+    step = unit / 4
+    lo, hi = sorted((slope * Fraction(moving[0][1]), slope * Fraction(moving[-1][0])))
+    for row in _midpoint_order(len(fixed) - 1):
+        p, q = fixed[row][1], fixed[row + 1][0]
+        v = p / 2 + q / 2
+        if not p < v < q:
+            yield None
+            continue
+        offset = c + cross * Fraction(v)
+        first, last = ceil((lo + offset) / step), floor((hi + offset) / step)
+        if first > last:
+            yield None
+            continue
+        # Even a very large viewport gets at most 32 proposals per line.
+        stride = (last - first) // 32 + 1
+        for k in range(first, last + 1, stride):
+            u = float((k * step - offset) / slope)
+            col = bisect_left(moving, (u,)) - 1
+            if not (0 <= col < len(moving) - 1 and moving[col][1] < u < moving[col + 1][0]):
+                yield None
+                continue
+            x, y = (v, u) if vertical else (u, v)
+            pixel = (row, col) if vertical else (col, row)
+            yield pixel if _relation_sample_satisfies(
+                relation, ops, ops.point(x), ops.point(y)
+            ) else None
+
+
+def _alternate_probes(
+    streams: list[Iterator[tuple[int, int] | None]],
+) -> Iterator[tuple[int, int] | None]:
+    """A whole alternative can prove presence. Never pair signs across branches."""
+    pending = deque(streams)
+    while pending:
+        stream = pending.popleft()
+        try:
+            pixel = next(stream)
+        except StopIteration:
+            continue
+        pending.append(stream)
+        yield pixel

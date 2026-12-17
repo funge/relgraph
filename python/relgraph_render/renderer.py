@@ -43,7 +43,11 @@ from relgraph_render._engine.rendering.adaptive_columns import (
     _adaptive_column_eligible,
     _adaptive_column_step,
 )
-from relgraph_render._engine.rendering.chord_search import _chord_probes
+from relgraph_render._engine.rendering.chord_search import (
+    _alternate_probes,
+    _chord_probes,
+    _gcd_probes,
+)
 from relgraph_render._engine.rendering.explicit_columns import _ExplicitColumn
 from relgraph_render._engine.evaluation.context import _IntervalOps
 from relgraph_render._engine.proofs.exact_pixel import (
@@ -603,10 +607,13 @@ class ProgressiveRenderer:
         self._preview_classifications = 0
         self._preview_cut_depth: int | None = None
         self._preview_active_seconds = 0.0
-        self._chord_search: Iterator[tuple[int, int] | None] | None = None
-        self._chord_steps = 0
-        self._chord_witnesses = 0
-        self._chord_since_regular = 0
+        self._foreground_search: Iterator[tuple[int, int] | None] | None = None
+        self._foreground_steps = 0
+        self._foreground_witnesses = 0
+        self._foreground_since_regular = 0
+        self._foreground_limit = 16000
+        self._foreground_sample = 2048
+        branches = self.formula.alternatives
         if (
             preview
             and not record_classification_boxes
@@ -621,20 +628,34 @@ class ProgressiveRenderer:
                 or self._guarded_explicit_pending
                 or self._relation_union_pending
             )
-            and len(self.formula.alternatives) == 1
-            and len(self.formula.alternatives[0]) == 1
+            and 1 <= len(branches) <= 8
+            and all(len(branch) == 1 for branch in branches)
         ):
-            relation = self.formula.alternatives[0][0]
+            relation = branches[0][0]
             if (
-                region_lookahead
+                len(branches) == 1
+                and region_lookahead
                 and relation.operator in ("<", ">")
                 and self._guarded_pixel_plan is None
                 and not self._gcd_primitive_ray_raster_pending
             ):
                 self._preview_cut_depth = 0
-            if relation.operator in ("=", "==") and relation.composite_periodic_phases:
-                self._chord_search = _chord_probes(
-                    relation, self.ops, self._x_edges, self._y_edges
+                if self._gcd_point_plan is not None:
+                    self._foreground_limit = min(2048, width * height // 16)
+                    self._foreground_sample = 64
+                    self._foreground_search = _gcd_probes(
+                        relation, self._gcd_point_plan, self.ops, self._x_edges, self._y_edges
+                    )
+            elif (len(branches) == 1 or not self.formula.shared_floor_sites) and all(
+                term.operator in ("=", "==") and term.composite_periodic_phases
+                for (term,) in branches
+            ):
+                streams = [
+                    _chord_probes(term, self.ops, self._x_edges, self._y_edges)
+                    for (term,) in branches
+                ]
+                self._foreground_search = (
+                    streams[0] if len(streams) == 1 else _alternate_probes(streams)
                 )
         self._pending_polygon: _CheapRegionWork | _LinearPolygonWork | None = None
         self._pending_polygon_context: _ClassificationTraceContext | None = None
@@ -1721,30 +1742,40 @@ class ProgressiveRenderer:
         ):
             self._complete_region_wave()
 
-    def _advance_chord_search(self) -> bool:
-        search = self._chord_search
+    def _advance_foreground_search(self) -> bool:
+        search = self._foreground_search
         assert search is not None
         try:
             pixel = next(search)
         except StopIteration:
-            self._chord_search = None
+            self._foreground_search = None
             return False
-        self._chord_steps += 1
-        self._chord_since_regular += 1
+        self._foreground_steps += 1
+        self._foreground_since_regular += 1
         state = Ternary.UNDECIDED
         if pixel is not None:
             x, y = pixel
-            if self._data[y * self.width + x] != Ternary.PRESENT:
+            index = y * self.width + x
+            # A private scan may be between preflight and atomic commit.
+            # Leave it and any queued pixel job exclusive, even on a hit.
+            held = self._pending_polygon.region if self._pending_polygon else None
+            if (
+                self._data[index] != Ternary.PRESENT
+                and index not in self._pixel_jobs
+                and index != self._inflight_pixel_job
+                and not self._pixel_job_regions
+                and not (held and held.x0 <= x < held.x1 and held.y0 <= y < held.y1)
+            ):
                 self._paint(_Region(x, x + 1, y, y + 1), Ternary.PRESENT)
-                self._chord_witnesses += 1
+                self._foreground_witnesses += 1
                 state = Ternary.PRESENT
         self._record_classification(state)
         # No gain on the startup sample: give the established renderer all
         # subsequent work. Never depend on a timing threshold for this choice.
-        if self._chord_steps >= 16000 or (
-            self._chord_steps >= 2048 and not self._chord_witnesses
+        if self._foreground_steps >= self._foreground_limit or (
+            self._foreground_steps >= self._foreground_sample and not self._foreground_witnesses
         ):
-            self._chord_search = None
+            self._foreground_search = None
         return True
 
     def _refine_interactive_budget(
@@ -1793,22 +1824,22 @@ class ProgressiveRenderer:
             # Give the startup probe a short lead, then reserve regular
             # service for region and pixel owners regardless of probe yield.
             if (
-                self._chord_search is not None
+                self._foreground_search is not None
                 and regions < max_regions
                 and (
-                    self._chord_steps < 2048
-                    or self._chord_since_regular < 15
+                    self._foreground_steps < 2048
+                    or self._foreground_since_regular < 15
                     or choice is None
                 )
                 and not self.complete
             ):
-                if self._advance_chord_search():
+                if self._advance_foreground_search():
                     completed += 1
                     regions += 1
                 continue
             if choice is None:
                 break
-            self._chord_since_regular = 0
+            self._foreground_since_regular = 0
             if choice == 0:
                 self._advance_polygon()
                 actual = True
