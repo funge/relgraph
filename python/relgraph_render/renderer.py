@@ -48,6 +48,7 @@ from relgraph_render._engine.rendering.chord_search import (
     _chord_probes,
     _gcd_probes,
     _inequality_probes,
+    _two_sided_trig,
 )
 from relgraph_render._engine.rendering.explicit_columns import _ExplicitColumn
 from relgraph_render._engine.evaluation.context import _IntervalOps
@@ -618,6 +619,7 @@ class ProgressiveRenderer:
         self._foreground_limit = 16000
         self._foreground_sample = 2048
         self._preview_union_points = False
+        self._preview_trig_chords = False
         branches = self.formula.alternatives
         if (
             preview
@@ -676,6 +678,13 @@ class ProgressiveRenderer:
                 self._foreground_search = (
                     streams[0] if len(streams) == 1 else _alternate_probes(streams)
                 )
+            elif (
+                region_lookahead
+                and len(branches) == 1
+                and len(branches[0]) == 1
+                and branches[0][0].operator in ("=", "==")
+            ):
+                self._preview_trig_chords = True
         self._pending_polygon: _CheapRegionWork | _LinearPolygonWork | None = None
         self._pending_polygon_context: _ClassificationTraceContext | None = None
         self._inflight_region: _Region | None = None
@@ -1273,16 +1282,23 @@ class ProgressiveRenderer:
     def request_refinement(self) -> None:
         if self._render_phase in {"preview", "preview_ready"}:
             if (
-                self._preview_union_points
-                and self._render_phase == "preview_ready"
+                self._render_phase == "preview_ready"
                 and not self._pixel_counts[Ternary.PRESENT]
                 and len(self._preview_deferred) >= 64
-                and _point_relations_resources(self.formula.constraints, max_nodes=384)
             ):
-                self._foreground_sample = 64
-                self._foreground_search = _inequality_probes(
-                    self.formula, self.ops, self._preview_deferred, self._x_edges, self._y_edges
-                )
+                if self._preview_union_points and _point_relations_resources(
+                    self.formula.constraints, max_nodes=384
+                ):
+                    self._foreground_sample = 64
+                    self._foreground_search = _inequality_probes(
+                        self.formula, self.ops, self._preview_deferred, self._x_edges, self._y_edges
+                    )
+                elif self._preview_trig_chords:
+                    relation = self.formula.constraints[0]
+                    if _two_sided_trig(relation, self.ops):
+                        self._foreground_search = _chord_probes(
+                            relation, self.ops, self._x_edges, self._y_edges
+                        )
             self._preview_pending.clear()
             self._preview_deferred = []
             self._render_phase = "refine"

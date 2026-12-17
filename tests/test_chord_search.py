@@ -218,6 +218,50 @@ class ChordSearchTests(unittest.TestCase):
             self.assertEqual(r._foreground_steps, 0 if trace else w*h//16)
             self.assertEqual(bytes(actual.data), expected)
 
+    def test_two_sided_chords_check_original_residual_after_blank_preview(self):
+        # Over [-2, 2]² the absolute value has a strictly negative operand.
+        # The equation reduces to y=0.123, strictly inside row 33.
+        r = self.renderer("abs(sin(12*x)+y-4)=4-sin(12*x)-2*y+0.123", 64, 64)
+        self.assertEqual(set(self.advance(r, 4096).data), {2})
+        self.assertIsNone(r._foreground_search)
+        r.request_refinement()
+        self.advance(r, 1)
+        self.assertEqual(r._foreground_steps, 1)
+        actual = self.advance(r, 2047)
+        self.assertEqual(r._foreground_steps, 2048)
+        self.assertGreater(r._foreground_witnesses, 0)
+        self.assertEqual({i // 64 for i, x in enumerate(actual.data) if x == 1}, {33})
+        self.assertNotIn(0, actual.data)
+
+    def test_two_sided_chords_stop_without_witnesses(self):
+        r = self.renderer("sin(12*x)+y=sin(12*x)+y+0.1", 64, 64)
+        self.advance(r, 4096)
+        r.request_refinement()
+        self.assertEqual(set(self.advance(r, 2048).data), {2})
+        self.assertEqual(r._foreground_steps, 2048)
+        self.assertIsNone(r._foreground_search)
+
+    def test_two_sided_chords_decline_other_routes(self):
+        source = "sin(12*x)+y=sin(12*x)+2*y-0.123"
+        early = self.renderer(source, 64, 64)
+        early.request_refinement()
+        self.assertIsNone(early._foreground_search)
+        for expression in (
+            "sin(x)+y=cos(y)+x",  # short deferred queue
+            "sin(12*x)=cos(12*y)",
+            "sin(12*x)+y=x+y",
+            "sin(12*x)+y=abs(sin(12*x)+y)",
+            "sin(12*x)+1/y=cos(12*y)+x",
+            "sin(12*x)+atan2(y,x)=cos(12*y)+x",
+            source + ";x>0",
+            source + " or x=y",
+        ):
+            with self.subTest(expression=expression):
+                r = self.renderer(expression, 64, 64)
+                self.advance(r, 4096)
+                r.request_refinement()
+                self.assertIsNone(r._foreground_search)
+
     def test_deferred_union_points_respect_guards_on_an_odd_grid(self):
         w, h = 73, 67
         r = self.renderer(

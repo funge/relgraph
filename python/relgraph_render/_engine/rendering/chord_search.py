@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Bounded scanline proposals; only a contained point or continuous chord can paint."""
 
+import ast
 from bisect import bisect_left
 from collections import deque
 from collections.abc import Generator, Iterator
@@ -10,7 +11,7 @@ from fractions import Fraction
 from math import ceil, floor, isfinite, nextafter
 
 from ..evaluation.context import _EvalResult, _IntervalOps
-from ..formulas.model import _Formula, _Relation
+from ..formulas.model import _Formula, _Relation, _call_operand, _plain_trig_arithmetic
 from ..intervals.core import _bool_is_true
 from ..proofs.lattice import _GCDAffinePointPlan
 from ..proofs.relation_policy import _relation_sample_satisfies
@@ -36,6 +37,18 @@ def _midpoint_order(length: int) -> Iterator[int]:
 
 def _opposite(a: int | None, b: int | None) -> bool:
     return (a == 1 and b == -1) or (a == -1 and b == 1)
+
+
+def _two_sided_trig(relation: _Relation, ops: _IntervalOps) -> bool:
+    """Scheduling only. Prove the original residual, including any absolute values."""
+    for side in (relation.left, relation.right):
+        inner = _call_operand(side, "abs") or side
+        # Only sin and cos calls survive this bounded grammar.
+        if not _plain_trig_arithmetic(inner) or ops.expression_dependency(inner) != "xy":
+            return False
+        if not any(isinstance(node, ast.Call) for node in ast.walk(inner)):
+            return False
+    return relation.abs_identity_argument() is None
 
 
 def _chord_probes(
