@@ -153,6 +153,19 @@ class _Relation:
         object.__setattr__(self, "affine_periodic_calls", tuple(calls))
 
     @cached_property
+    def gcd_arguments(self) -> tuple[ast.expr, ...]:
+        """Keep syntax only. Every proof box still needs its own constancy checks."""
+        return tuple(
+            argument
+            for root in (self.left, self.right)
+            for node in ast.walk(root)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "gcd"
+            for argument in node.args
+        )
+
+    @cached_property
     def repeats_angular_expression(self) -> bool:
         """Limit scalar box caching to repeated angles on this finalized tree."""
         seen: set[str] = set()

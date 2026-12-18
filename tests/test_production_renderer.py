@@ -255,6 +255,55 @@ class ResidualBoxCacheTests(unittest.TestCase):
                 self.assertEqual(*outcomes)
                 self.assertLess(counts[1], counts[0])
 
+    def test_chart_search_stops_at_decisive_signs_without_changing_proof_kind(self):
+        ops = _IntervalOps(os.environ["RELGRAPH_TEST_LIBRARY"])
+        relation = self.relation("x+y=0")
+        axis = ops.make(-1, 1)
+        (chart,) = sign_change._semantic_residual_charts(relation, axis, axis, ops)
+        kind = sign_change._SignChangeProofKind
+        edges = len(sign_change._geometry._edge_samples(axis, axis))
+        inside = len(sign_change._geometry._interior_samples(axis)) ** 2
+        for signs, expected in (
+            ([0], kind.STANDARD_SAMPLE),
+            ([-1, None, 1], kind.STANDARD_SAMPLE),
+            ([1]*edges + [0, -1], kind.STANDARD_SAMPLE),
+            ([None]*edges + [1, -1], kind.STANDARD_SAMPLE),
+            ([1]*(edges + inside) + [-1], kind.SALIENT_SAMPLE),
+            ([1]*edges + [0]*inside + [0, None], kind.NONE),
+            ([None]*(edges + inside) + [1, -1], kind.SALIENT_SAMPLE),
+        ):
+            with (
+                self.subTest(signs=signs),
+                patch.object(sign_change, "_sample_residual_sign", side_effect=signs) as sample,
+                patch.object(
+                    sign_change, "_salient_residual_sample_points",
+                    return_value=((0.1, 0.2), (0.2, 0.1)),
+                ),
+            ):
+                actual = sign_change._chart_sign_change_proof_kind(relation, ops, chart)
+                self.assertEqual(actual, expected)
+                self.assertEqual(sample.call_count, len(signs))
+
+    def test_gcd_sites_include_nested_calls_and_recheck_each_box(self):
+        ops = _IntervalOps(os.environ["RELGRAPH_TEST_LIBRARY"])
+        relation = self.relation("gcd(floor(x),2)+gcd(floor(x),3)=gcd(gcd(floor(y),4),5)")
+        self.assertEqual(len(relation.gcd_arguments), 8)
+        singleton = ops.make(0.1, 0.2)
+        jump = ops.make(0.9, 1.1)
+        check = sign_change._relation_has_noncontinuous_gcd
+        with patch.object(sign_change, "_eval_expr", wraps=sign_change._eval_expr) as evaluate:
+            self.assertFalse(check(relation, singleton, singleton, ops))
+            caches = [call.kwargs["cache"] for call in evaluate.call_args_list]
+            self.assertTrue(caches[0])
+            self.assertTrue(all(c is caches[0] for c in caches))
+            self.assertTrue(check(relation, singleton, jump, ops))
+            self.assertIsNot(evaluate.call_args.kwargs["cache"], caches[0])
+            self.assertTrue(check(relation, jump, singleton, ops))
+            with ops.bind_eval_sets({}):
+                check(relation, singleton, singleton, ops)
+                self.assertIsNone(evaluate.call_args.kwargs["cache"])
+        self.assertEqual(ops._point_eval_cache, {})
+
     def test_sign_change_requires_a_defined_connected_chart(self):
         relation = self.relation("atan2(y,x)+atan2(y,x)=0")
         ops = _IntervalOps(os.environ["RELGRAPH_TEST_LIBRARY"])

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from . import residuals as _residuals
 from . import geometry as _geometry
-import ast
 import math
 from collections import deque
 from dataclasses import dataclass
@@ -42,29 +41,31 @@ def _relation_has_noncontinuous_gcd(
     y: _CInterval,
     ops: _IntervalOps,
 ) -> bool:
-    for expression in (relation.left, relation.right):
-        for node in ast.walk(expression):
-            if not (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "gcd"
-            ):
-                continue
-            for argument_node in node.args:
-                argument = _eval_expr(argument_node, x, y, ops)
-                if argument.continuous and _interval_is_point(argument.interval, ops):
-                    continue
-                # A total finite singleton image on this whole box is a
-                # constant argument, regardless of conservative dependency
-                # continuity. Never borrow conditional or partial facts.
-                if not (
-                    type(ops) is _IntervalOps
-                    and ops._eval_set_scope is None
-                    and _bool_is_true(argument.defined)
-                    and math.isfinite(argument.interval.lo)
-                    and _interval_is_point(argument.interval, ops)
-                ):
-                    return True
+    arguments = relation.gcd_arguments
+    if not arguments:
+        return False
+    # Tupper §4.5. Multiple gcd sites can repeat entire argument trees.
+    # Share the complete scalar results only for this call on this box.
+    cache = (
+        _LocalEvalCache()
+        if len(arguments) > 2 and type(ops) is _IntervalOps and ops._eval_set_scope is None
+        else None
+    )
+    for argument_node in arguments:
+        argument = _eval_expr(argument_node, x, y, ops, cache=cache)
+        if argument.continuous and _interval_is_point(argument.interval, ops):
+            continue
+        # A total finite singleton image on this whole box is a
+        # constant argument, regardless of conservative dependency
+        # continuity. Never borrow conditional or partial facts.
+        if not (
+            type(ops) is _IntervalOps
+            and ops._eval_set_scope is None
+            and _bool_is_true(argument.defined)
+            and math.isfinite(argument.interval.lo)
+            and _interval_is_point(argument.interval, ops)
+        ):
+            return True
     return False
 
 
@@ -312,42 +313,32 @@ def _chart_sign_change_proof_kind(
     ):
         return _SignChangeProofKind.NONE
 
-    edge_samples = _geometry._edge_samples(chart.x, chart.y)
-    edge_values = [
-        _sample_residual_sign(relation, ops, x_value, y_value)
-        for x_value, y_value in edge_samples
-    ]
-    if any(sign == 0 for sign in edge_values):
-        return _SignChangeProofKind.STANDARD_SAMPLE
-
-    for start, end in _edge_segments(len(edge_values)):
-        first = edge_values[start]
-        second = edge_values[end]
-        if first is not None and second is not None and first != second:
+    # Tupper §4.2.6. All samples belong to this one connected chart.
+    # The first opposite signs suffice, even with unknowns between them.
+    # Preserve the existing exact-zero admission on the boundary only.
+    first = None
+    for x, y in _geometry._edge_samples(chart.x, chart.y):
+        sign = _sample_residual_sign(relation, ops, x, y)
+        if sign is None:
+            continue
+        if sign == 0 or (first is not None and sign != first):
             return _SignChangeProofKind.STANDARD_SAMPLE
+        first = sign
 
-    interior_values = [
-        _sample_residual_sign(relation, ops, x_value, y_value)
-        for x_value in _geometry._interior_samples(chart.x)
-        for y_value in _geometry._interior_samples(chart.y)
-    ]
-    standard_signs = {
-        sign for sign in (*edge_values, *interior_values) if sign is not None
-    }
-    if -1 in standard_signs and 1 in standard_signs:
-        return _SignChangeProofKind.STANDARD_SAMPLE
+    for x in _geometry._interior_samples(chart.x):
+        for y in _geometry._interior_samples(chart.y):
+            sign = _sample_residual_sign(relation, ops, x, y)
+            if sign in (-1, 1):
+                if first is not None and sign != first:
+                    return _SignChangeProofKind.STANDARD_SAMPLE
+                first = sign
 
-    salient_values = [
-        _sample_residual_sign(relation, ops, x_value, y_value)
-        for x_value, y_value in _salient_residual_sample_points(relation, chart)
-    ]
-    signs = {
-        sign
-        for sign in (*edge_values, *interior_values, *salient_values)
-        if sign is not None
-    }
-    if -1 in signs and 1 in signs:
-        return _SignChangeProofKind.SALIENT_SAMPLE
+    for x, y in _salient_residual_sample_points(relation, chart):
+        sign = _sample_residual_sign(relation, ops, x, y)
+        if sign in (-1, 1):
+            if first is not None and sign != first:
+                return _SignChangeProofKind.SALIENT_SAMPLE
+            first = sign
     return _SignChangeProofKind.NONE
 
 
@@ -420,7 +411,3 @@ def _sample_residual_sign(
     if point.lo > 0.0:
         return 1
     return None
-
-
-def _edge_segments(sample_count: int) -> tuple[tuple[int, int], ...]:
-    return tuple((index, (index + 1) % sample_count) for index in range(sample_count))
