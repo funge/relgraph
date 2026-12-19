@@ -28,6 +28,7 @@ from fractions import Fraction
 from typing import Generator
 
 from .branches import _BRANCH_SITE_MAX_ENTRIES
+from .polar_projection import _PolarProjection, _polar_projection
 
 from relgraph_render._engine.formulas.model import (
     _Formula,
@@ -238,6 +239,7 @@ class _IntervalOps(_NumericIntervalOps):
         ] = {}
         self._rational_source_declines: set[ast.AST] = set()
         self._trig_source_preflight: dict[ast.AST, int | None] = {}
+        self._polar_projections: dict[ast.AST, _PolarProjection] = {}
         self._piece_source_admission: dict[
             tuple[tuple[ast.AST, ...], bool], tuple[bool, bool]
         ] = {}
@@ -553,6 +555,7 @@ class _IntervalOps(_NumericIntervalOps):
         self._literal_intervals.clear()
         self._rational_source_declines.clear()
         self._trig_source_preflight.clear()
+        self._polar_projections.clear()
         self._piece_source_admission.clear()
         self._quotient_source_preparation.clear()
         self._source_preparation_nodes.clear()
@@ -568,7 +571,12 @@ class _IntervalOps(_NumericIntervalOps):
                             > _SOURCE_PREPARATION_MAX_NODES
                         ):
                             self._source_preparation_nodes.clear()
+                            self._polar_projections.clear()
                             oversized = True
+                        elif isinstance(node, ast.Call):
+                            plan = _polar_projection(node)
+                            if plan is not None:
+                                self._polar_projections[node] = plan
                     if (
                         isinstance(node, (ast.BinOp, ast.UnaryOp, ast.Call))
                         and self.expression_dependency(node) == "xy"

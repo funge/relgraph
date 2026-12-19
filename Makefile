@@ -188,6 +188,7 @@ test-evaluation: $(SHARED_LIB)
 	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_pixel_refinement.py
 	PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_waves.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_production_renderer.py
+	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_polar_projection.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_proof_rewrite_lifecycle.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_chord_search.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_ray_reflection.py

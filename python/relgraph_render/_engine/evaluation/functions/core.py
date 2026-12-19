@@ -18,6 +18,7 @@ from math import isfinite as _certificate_isfinite
 
 from .sinc import _inverse_sinc_eval_set as _inverse_sinc_eval_set
 from .discrete import _integer_function_eval_set as _integer_function_eval_set
+from ..polar_projection import _evaluate_polar_projection
 from ..linear_rational import _linear_rational_plan as _linear_rational_plan
 from ..literals import _constant_literal_interval as _constant_literal_interval
 
@@ -230,6 +231,14 @@ def _eval_expr_set_uncached(
     y: _CInterval,
     ops: _IntervalOps,
 ) -> _EvalSet:
+    if ops._polar_projections and ops._eval_set_scope is None:
+        plan = ops._polar_projections.get(node)
+        if plan is not None:
+            projected = _evaluate_polar_projection(
+                plan, x, y, ops, lambda phase: _eval_expr_set(phase, x, y, ops)
+            )
+            if projected is not None:
+                return projected
     return _shared_dispatch._eval_expr_set_uncached(
         node,
         x,
