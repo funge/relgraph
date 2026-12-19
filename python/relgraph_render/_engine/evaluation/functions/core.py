@@ -220,7 +220,19 @@ def _eval_expr_set(
     cached = ops.cached_eval_set(node, dependency, x, y)
     if cached is not None:
         return cached
-    value = _eval_expr_set_uncached(node, x, y, ops)
+    value = None
+    if (
+        type(ops) is _IntervalOps
+        and ops._polar_projections
+        and ops._eval_set_scope is None
+    ):
+        plan = ops._polar_projections.get(node)
+        if plan is not None:
+            value = _evaluate_polar_projection(
+                plan, x, y, ops, lambda phase: _eval_expr_set(phase, x, y, ops)
+            )
+    if value is None:
+        value = _eval_expr_set_uncached(node, x, y, ops)
     ops.store_eval_set(node, dependency, x, y, value)
     return value
 
@@ -231,14 +243,6 @@ def _eval_expr_set_uncached(
     y: _CInterval,
     ops: _IntervalOps,
 ) -> _EvalSet:
-    if ops._polar_projections and ops._eval_set_scope is None:
-        plan = ops._polar_projections.get(node)
-        if plan is not None:
-            projected = _evaluate_polar_projection(
-                plan, x, y, ops, lambda phase: _eval_expr_set(phase, x, y, ops)
-            )
-            if projected is not None:
-                return projected
     return _shared_dispatch._eval_expr_set_uncached(
         node,
         x,

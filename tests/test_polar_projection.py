@@ -47,7 +47,7 @@ class PolarProjectionTests(unittest.TestCase):
     def test_exact_signed_ratio_samples(self):
         rng = random.Random(17549)
         for trig, suffix in product(
-            ("sin", "cos"), ("", "+floor(x)*pi", "+pi*ceil(y)")
+            ("sin", "cos"), ("+floor(x)*pi", "+pi*ceil(y)")
         ):
             admitted = 0
             for _ in range(120):
@@ -74,10 +74,11 @@ class PolarProjectionTests(unittest.TestCase):
 
     def test_declines_where_denominator_or_phase_is_not_certified(self):
         for source, bounds in (
-            ("sin(atan2(y,x))", (-1, 1, -1, 1)),
-            ("cos(atan2(y,x))", (0, 0, 0, 0)),
-            ("sin(atan2(y,x))", (0, 0, 5e-324, 5e-324)),
-            ("sin(atan2(y,x))", (1e305, 1e306, 1e305, 1e306)),
+            ("sin(atan2(y,x)+floor(0)*pi)", (-1, 1, -1, 1)),
+            ("cos(atan2(y,x)+floor(0)*pi)", (0, 0, 0, 0)),
+            ("sin(atan2(y,x))", (-2, -1, -0.125, 0.125)),
+            ("sin(atan2(y,x)+floor(0)*pi)", (0, 0, 5e-324, 5e-324)),
+            ("sin(atan2(y,x)+floor(0)*pi)", (1e305, 1e306, 1e305, 1e306)),
             ("sin(atan2(y,x)+floor(1/x)*pi)", (-1, 1, 1, 2)),
             ("sin(atan2(y,x)+pi*floor(x))", (-2.1, -1.9, 1, 2)),
             ("sin(atan2(y,x)+x*pi)", (1, 2, 1, 2)),
@@ -87,7 +88,7 @@ class PolarProjectionTests(unittest.TestCase):
                 self.assertIsNone(self.try_projection(source, bounds))
 
     def test_branch_cut_and_formula_owned_admission(self):
-        source = "cos(atan2(y,x)) < -0.5"
+        source = "cos(atan2(y,x)+floor(0)*pi) < -0.5"
         formula = parse_formula(source)
         node = formula.constraints[0].left
         self.assertFalse(self.ops._polar_projections)

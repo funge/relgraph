@@ -19,7 +19,7 @@ from relgraph_render._engine.intervals.core import _IntervalOps
 @dataclass(frozen=True)
 class _PolarProjection:
     axis: str
-    phase: ast.Call | None
+    phase: ast.Call
 
 
 def _named(node: ast.AST, spelling: str) -> bool:
@@ -39,22 +39,23 @@ def _call(node: ast.AST, names: tuple[str, ...], count: int) -> bool:
 def _polar_projection(node: ast.Call) -> _PolarProjection | None:
     if not _call(node, ("sin", "cos"), 1):
         return None
-    angle = node.args[0]
-    phase = None
-    if isinstance(angle, ast.BinOp) and isinstance(angle.op, ast.Add):
-        angle, term = angle.left, angle.right
-        if not _call(angle, ("atan2",), 2):
-            angle, term = term, angle
-        if not isinstance(term, ast.BinOp) or not isinstance(term.op, ast.Mult):
-            return None
-        candidate, pi = term.left, term.right
-        if not _named(pi, "pi"):
-            pi, candidate = candidate, pi
-        if not _named(pi, "pi") or not isinstance(candidate, ast.Call):
-            return None
-        if not _call(candidate, ("floor", "ceil"), 1):
-            return None
-        phase = candidate
+    summed = node.args[0]
+    # Admit the phase-shifted composition only. Plain atan2 compositions
+    # retain the established chart and primitive-observation behavior.
+    if not isinstance(summed, ast.BinOp) or not isinstance(summed.op, ast.Add):
+        return None
+    angle, term = summed.left, summed.right
+    if not _call(angle, ("atan2",), 2):
+        angle, term = term, angle
+    if not isinstance(term, ast.BinOp) or not isinstance(term.op, ast.Mult):
+        return None
+    phase, pi = term.left, term.right
+    if not _named(pi, "pi"):
+        pi, phase = phase, pi
+    if not _named(pi, "pi") or not isinstance(phase, ast.Call):
+        return None
+    if not _call(phase, ("floor", "ceil"), 1):
+        return None
     if not isinstance(angle, ast.Call) or not _call(angle, ("atan2",), 2):
         return None
     if not (_named(angle.args[0], "y") and _named(angle.args[1], "x")):
@@ -74,22 +75,20 @@ def _evaluate_polar_projection(
     if x.lo > x.hi or y.lo > y.hi or (x.lo <= 0 <= x.hi and y.lo <= 0 <= y.hi):
         return None
 
-    odd_phase = False
-    if plan.phase is not None:
-        phase = evaluate_phase(plan.phase)
-        if not _bool_is_true(phase.defined) or not phase.branches:
-            return None
-        k = phase.branches[0].interval.lo
-        if not math.isfinite(k) or abs(k) >= 2**53 or not k.is_integer():
-            return None
-        if any(
-            not _bool_is_true(branch.defined)
-            or branch.interval.lo != k
-            or branch.interval.hi != k
-            for branch in phase.branches
-        ):
-            return None
-        odd_phase = bool(int(k) % 2)
+    phase = evaluate_phase(plan.phase)
+    if not _bool_is_true(phase.defined) or not phase.branches:
+        return None
+    k = phase.branches[0].interval.lo
+    if not math.isfinite(k) or abs(k) >= 2**53 or not k.is_integer():
+        return None
+    if any(
+        not _bool_is_true(branch.defined)
+        or branch.interval.lo != k
+        or branch.interval.hi != k
+        for branch in phase.branches
+    ):
+        return None
+    odd_phase = bool(int(k) % 2)
 
     # Away from the undefined origin, sin(atan2(y,x)) = y/r and
     # cos(atan2(y,x)) = x/r. A fixed integer multiple of pi contributes
