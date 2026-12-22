@@ -29,6 +29,7 @@ class _SeparableInequality:
     column: ast.expr
     row: ast.expr
     scale: int
+    maximum: bool = False
 
 
 @dataclass(frozen=True)
@@ -36,7 +37,7 @@ class _SparseTileBatch:
     pixels: tuple[tuple[int, int, Ternary], ...]
 
 
-def _single_valued_arithmetic(expr: ast.expr) -> bool:
+def _single_valued_arithmetic(expr: ast.expr, *, allow_square: bool) -> bool:
     # First slice: bounded syntax, no multivalued branch choices, guards or
     # discrete/piecewise operations. The interval evaluator still proves the
     # total-domain condition on each box; sqrt, for example, may be partial.
@@ -52,7 +53,17 @@ def _single_valued_arithmetic(expr: ast.expr) -> bool:
             ):
                 return False
         elif isinstance(node, ast.BinOp):
-            if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+            if allow_square and isinstance(node.op, ast.Pow):
+                exponent = node.right
+                if (
+                    not isinstance(exponent, ast.Constant)
+                    or type(exponent.value) is not int
+                    or exponent.value != 2
+                    or hasattr(exponent, "_graphing_exact_decimal_numerator")
+                    or hasattr(exponent, "_graphing_exact_decimal_denominator")
+                ):
+                    return False
+            elif not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
                 return False
         elif isinstance(node, ast.UnaryOp):
             if not isinstance(node.op, (ast.UAdd, ast.USub)):
@@ -67,10 +78,11 @@ def _single_valued_arithmetic(expr: ast.expr) -> bool:
 def _separable_inequality(
     left: ast.expr, right: ast.expr, operator: str, ops: _IntervalOps
 ) -> _SeparableInequality | None:
-    if operator != ">":
+    maximum = operator == "<"
+    if not maximum and operator != ">":
         return None
     scale = 1
-    if isinstance(right, ast.BinOp) and isinstance(right.op, ast.Mult):
+    if not maximum and isinstance(right, ast.BinOp) and isinstance(right.op, ast.Mult):
         factor = right.left
         if (
             not isinstance(factor, ast.Constant)
@@ -82,19 +94,33 @@ def _separable_inequality(
             return None
         scale = factor.value
         right = right.right
-    if not isinstance(right, ast.BinOp) or not isinstance(right.op, ast.Add):
-        return None
-    a, b = right.left, right.right
+    if maximum:
+        if (
+            not isinstance(right, ast.Call)
+            or not isinstance(right.func, ast.Name)
+            or right.func.id != "max"
+            or right.keywords
+            or len(right.args) != 2
+        ):
+            return None
+        a, b = right.args
+    else:
+        if not isinstance(right, ast.BinOp) or not isinstance(right.op, ast.Add):
+            return None
+        a, b = right.left, right.right
     dep_a, dep_b = ops.expression_dependency(a), ops.expression_dependency(b)
     if (dep_a, dep_b) == ("y", "x"):
         a, b, dep_a, dep_b = b, a, dep_b, dep_a
     if (
         (dep_a, dep_b) != ("x", "y")
         or ops.expression_dependency(left) != "xy"
-        or not all(_single_valued_arithmetic(expr) for expr in (left, a, b))
+        or not all(
+            _single_valued_arithmetic(expr, allow_square=maximum)
+            for expr in (left, a, b)
+        )
     ):
         return None
-    return _SeparableInequality(left, a, b, scale)
+    return _SeparableInequality(left, a, b, scale, maximum)
 
 
 def _total_bounds(
@@ -114,7 +140,12 @@ def _total_bounds(
 
 
 def _axis_values(
-    expr: ast.expr, edges: _Edges, index: int, axis: int, ops: _IntervalOps
+    expr: ast.expr,
+    edges: _Edges,
+    index: int,
+    axis: int,
+    ops: _IntervalOps,
+    maximum: bool = False,
 ) -> _Envelope | None:
     l, h = edges[index], edges[index + 1]
     zero = ops.point(0.0)
@@ -127,17 +158,21 @@ def _axis_values(
     covering = at(l[0], h[1])
     if covering is None:
         return None
-    witness_upper = inf
+    witness_bound = -inf if maximum else inf
     if l[1] <= h[0]:
         # These are candidates only. Inward edges establish containment;
-        # evaluating the actual point gives an outward upper endpoint.
+        # evaluating the actual point gives an outward directed endpoint.
         midpoint = l[1] + (h[0] - l[1]) / 2
         for point in {l[1], h[0], midpoint}:
             if l[1] <= point <= h[0]:
                 witness = at(point, point)
                 if witness is not None:
-                    witness_upper = min(witness_upper, witness[1])
-    return covering[0], witness_upper
+                    witness_bound = (
+                        max(witness_bound, witness[0])
+                        if maximum
+                        else min(witness_bound, witness[1])
+                    )
+    return covering[1 if maximum else 0], witness_bound
 
 
 def _scaled_sum(a: float, b: float, scale: int, direction: float) -> float:
@@ -188,10 +223,12 @@ def _separable_batches(
                 ys.clear()
             for col in range(c, c1):
                 if col not in xs:
-                    xs[col] = _axis_values(plan.column, xedges, col, 0, ops)
+                    xs[col] = _axis_values(
+                        plan.column, xedges, col, 0, ops, plan.maximum
+                    )
             for row in range(d, d1):
                 if row not in ys:
-                    ys[row] = _axis_values(plan.row, yedges, row, 1, ops)
+                    ys[row] = _axis_values(plan.row, yedges, row, 1, ops, plan.maximum)
             for row in range(d, d1):
                 yv = ys[row]
                 if yv is None:
@@ -199,6 +236,19 @@ def _separable_batches(
                 for col in range(c, c1):
                     xv = xs[col]
                     if xv is None or data[row * width + col] != Ternary.UNDECIDED:
+                        continue
+                    if plan.maximum:
+                        # Existence uses a contained joint point and at least
+                        # one sufficiently large, directed point lower bound.
+                        if (
+                            isfinite(xv[1])
+                            and isfinite(yv[1])
+                            and coupled[1] < max(xv[1], yv[1])
+                        ):
+                            pixels.append((col, row, Ternary.PRESENT))
+                        # Exclusion covers both independent alternatives.
+                        elif coupled[0] >= max(xv[0], yv[0]):
+                            pixels.append((col, row, Ternary.ABSENT))
                         continue
                     # Same joint contained point: each chosen coordinate
                     # minimizes only its own term; L is bounded over the tile.
