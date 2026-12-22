@@ -43,6 +43,11 @@ from relgraph_render._engine.rendering.adaptive_columns import (
     _adaptive_column_eligible,
     _adaptive_column_step,
 )
+from relgraph_render._engine.proofs.separable_inequality import (
+    _SparseTileBatch,
+    _separable_batches,
+    _separable_inequality,
+)
 from relgraph_render._engine.proofs.cosine_crossings import (
     _crossing_witness_batches,
     _strict_cosine_product,
@@ -617,8 +622,12 @@ class ProgressiveRenderer:
         self._preview_classifications = 0
         self._preview_cut_depth: int | None = None
         self._preview_active_seconds = 0.0
-        self._foreground_search: Iterator[tuple[int, int] | list[tuple[int, int]] | None] | None = None
+        self._foreground_search: Iterator[
+            tuple[int, int] | list[tuple[int, int]] | _SparseTileBatch | None
+        ] | None = None
         self._crossing_foreground = False
+        self._separable_search = False
+        self._separable_hits = 0
         self._crossing_regular = 0
         self._foreground_steps = 0
         self._foreground_witnesses = 0
@@ -1352,6 +1361,18 @@ class ProgressiveRenderer:
                     self._foreground_search = _crossing_witness_batches(
                         factors, self._x_edges, self._y_edges, self._data
                     )
+                elif (
+                    self.undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
+                    and (plan := _separable_inequality(
+                        relation.left, relation.right, relation.operator, self.ops
+                    )) is not None
+                ):
+                    self._separable_search = True
+                    self._foreground_limit = 32768
+                    self._foreground_sample = 64
+                    self._foreground_search = _separable_batches(
+                        plan, self._x_edges, self._y_edges, self.ops, self._data
+                    )
             self._preview_pending.clear()
             self._preview_deferred = []
             self._render_phase = "refine"
@@ -1853,9 +1874,14 @@ class ProgressiveRenderer:
         self._foreground_steps += 1
         self._foreground_since_regular += 1
         state = Ternary.UNDECIDED
-        is_batch = isinstance(pixel, list)
-        pixels = pixel if isinstance(pixel, list) else (() if pixel is None else (pixel,))
-        for x, y in pixels:
+        is_sparse = isinstance(pixel, _SparseTileBatch)
+        is_batch = isinstance(pixel, (list, _SparseTileBatch))
+        if isinstance(pixel, _SparseTileBatch):
+            certificates = pixel.pixels
+        else:
+            pixels = pixel if isinstance(pixel, list) else (() if pixel is None else (pixel,))
+            certificates = tuple((x, y, Ternary.PRESENT) for x, y in pixels)
+        for x, y, certificate in certificates:
             index = y * self.width + x
             # A private scan may be between preflight and atomic commit.
             # Leave it and any queued pixel job exclusive, even on a hit.
@@ -1868,14 +1894,19 @@ class ProgressiveRenderer:
                 and not self._pixel_job_regions
                 and not (held and held.x0 <= x < held.x1 and held.y0 <= y < held.y1)
             ):
-                self._paint(_Region(x, x + 1, y, y + 1), Ternary.PRESENT)
-                self._foreground_witnesses += 1
-                state = Ternary.PRESENT
+                self._paint(_Region(x, x + 1, y, y + 1), certificate)
+                if certificate == Ternary.PRESENT:
+                    self._foreground_witnesses += 1
+                if is_sparse:
+                    self._separable_hits += 1
+                if state != Ternary.PRESENT:
+                    state = certificate
         self._record_classification(state)
         # No gain on the startup sample: give the established renderer all
         # subsequent work. Never depend on a timing threshold for this choice.
         if self._foreground_steps >= self._foreground_limit or (
-            self._foreground_steps >= self._foreground_sample and not self._foreground_witnesses
+            self._foreground_steps >= self._foreground_sample
+            and not (self._separable_hits if is_sparse else self._foreground_witnesses)
         ):
             self._foreground_search = None
         return True
@@ -1931,7 +1962,7 @@ class ProgressiveRenderer:
                 and (
                     (
                         self._crossing_regular >= 6
-                        if self._crossing_foreground
+                        if self._crossing_foreground or self._separable_search
                         else self._foreground_steps < 2048 or self._foreground_since_regular < 15
                     )
                     or choice is None
@@ -1961,7 +1992,10 @@ class ProgressiveRenderer:
                 boxes += processed
             self._finish_interactive_wave()
             if actual:
-                if self._crossing_foreground and self._foreground_search is not None:
+                if (
+                    (self._crossing_foreground or self._separable_search)
+                    and self._foreground_search is not None
+                ):
                     self._crossing_regular += 1
                 completed += 1
                 self._interactive_cursor = (choice + 1) % 3
