@@ -43,6 +43,10 @@ from relgraph_render._engine.rendering.adaptive_columns import (
     _adaptive_column_eligible,
     _adaptive_column_step,
 )
+from relgraph_render._engine.proofs.cosine_crossings import (
+    _crossing_witness_batches,
+    _strict_cosine_product,
+)
 from relgraph_render._engine.rendering.chord_search import (
     _alternate_probes,
     _chord_probes,
@@ -613,7 +617,9 @@ class ProgressiveRenderer:
         self._preview_classifications = 0
         self._preview_cut_depth: int | None = None
         self._preview_active_seconds = 0.0
-        self._foreground_search: Iterator[tuple[int, int] | None] | None = None
+        self._foreground_search: Iterator[tuple[int, int] | list[tuple[int, int]] | None] | None = None
+        self._crossing_foreground = False
+        self._crossing_regular = 0
         self._foreground_steps = 0
         self._foreground_witnesses = 0
         self._foreground_since_regular = 0
@@ -1330,6 +1336,22 @@ class ProgressiveRenderer:
                 self._foreground_search = _chord_probes(
                     equation, self.ops, self._x_edges, self._y_edges, guarded=self.formula
                 )
+            if (
+                self._foreground_search is None
+                and not self._record_classification_boxes
+                and self._guarded_pixel_plan is None
+                and len(self.formula.alternatives) == 1
+                and len(self.formula.alternatives[0]) == 1
+            ):
+                relation = self.formula.constraints[0]
+                factors = _strict_cosine_product(relation.left, relation.right, relation.operator)
+                if factors is not None:
+                    self._crossing_foreground = True
+                    self._foreground_limit = 3300
+                    self._foreground_sample = 64
+                    self._foreground_search = _crossing_witness_batches(
+                        factors, self._x_edges, self._y_edges, self._data
+                    )
             self._preview_pending.clear()
             self._preview_deferred = []
             self._render_phase = "refine"
@@ -1827,17 +1849,20 @@ class ProgressiveRenderer:
         except StopIteration:
             self._foreground_search = None
             return False
+        self._crossing_regular = 0
         self._foreground_steps += 1
         self._foreground_since_regular += 1
         state = Ternary.UNDECIDED
-        if pixel is not None:
-            x, y = pixel
+        is_batch = isinstance(pixel, list)
+        pixels = pixel if isinstance(pixel, list) else (() if pixel is None else (pixel,))
+        for x, y in pixels:
             index = y * self.width + x
             # A private scan may be between preflight and atomic commit.
             # Leave it and any queued pixel job exclusive, even on a hit.
             held = self._pending_polygon.region if self._pending_polygon else None
             if (
-                self._data[index] != Ternary.PRESENT
+                (self._data[index] == Ternary.UNDECIDED if is_batch
+                 else self._data[index] != Ternary.PRESENT)
                 and index not in self._pixel_jobs
                 and index != self._inflight_pixel_job
                 and not self._pixel_job_regions
@@ -1904,8 +1929,11 @@ class ProgressiveRenderer:
                 self._foreground_search is not None
                 and regions < max_regions
                 and (
-                    self._foreground_steps < 2048
-                    or self._foreground_since_regular < 15
+                    (
+                        self._crossing_regular >= 6
+                        if self._crossing_foreground
+                        else self._foreground_steps < 2048 or self._foreground_since_regular < 15
+                    )
                     or choice is None
                 )
                 and not self.complete
@@ -1933,6 +1961,8 @@ class ProgressiveRenderer:
                 boxes += processed
             self._finish_interactive_wave()
             if actual:
+                if self._crossing_foreground and self._foreground_search is not None:
+                    self._crossing_regular += 1
                 completed += 1
                 self._interactive_cursor = (choice + 1) % 3
             else:
