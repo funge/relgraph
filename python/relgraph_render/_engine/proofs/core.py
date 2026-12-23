@@ -282,7 +282,7 @@ def _alternative_relation(
     )
     result = _BOOL_TRUE
     checked_correlated_absence = False
-    digit_relation = _decimal_digit_relation(constraints)
+    digit_relation = _decimal_digit_relation(constraints, x, y, ops)
     for constraint in _constraint_evaluation_order(constraints):
         has_decimal_guard_cover = (
             digit_relation is not None
@@ -445,7 +445,7 @@ def _periodic_guard_correlated_branch_relation(
             return _BOOL_FALSE
 
         other_constraints = constraints[:index] + constraints[index + 1 :]
-        digit_relation = _decimal_digit_relation(other_constraints)
+        digit_relation = _decimal_digit_relation(other_constraints, x, y, ops)
         non_digit_constraints = tuple(
             other_constraint
             for other_constraint in other_constraints

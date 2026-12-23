@@ -396,7 +396,7 @@ def _formula_point_sample_satisfies(
                 perf_counter() - stage_start,
             )
     if any(
-        _decimal_digit_relation(alternative) is not None
+        _decimal_digit_relation(alternative, x, y, ops) is not None
         for alternative in formula.alternatives
     ):
         # Point witnesses are ordinary relation evaluations (Tupper 4.2.4).

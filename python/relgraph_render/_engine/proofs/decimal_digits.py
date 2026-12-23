@@ -27,10 +27,23 @@ from ..intervals.kernel import _CBoolInterval, _CInterval
 
 def _decimal_digit_relation(
     constraints: tuple[_Relation, ...],
+    x: _CInterval,
+    y: _CInterval,
+    ops: _IntervalOps,
 ) -> _Relation | None:
     for constraint in constraints:
-        if _decimal_digit_relation_parts(constraint) is not None:
-            return constraint
+        parts = _decimal_digit_relation_parts(constraint)
+        if parts is None:
+            continue
+        digit, _ = parts
+        inputs = _decimal_digit_inputs(digit)
+        # A structural match alone must not displace ordinary evaluation
+        # when the cube or its scale lies outside the exact digit model.
+        if inputs is None or (
+            inputs[0] == 3 and _decimal_digit_possible_values(digit, x, y, ops) is None
+        ):
+            continue
+        return constraint
     return None
 
 
@@ -76,23 +89,18 @@ def _decimal_digit_scale_guard_relation(
     if digit_parts is None or relation.operator != ">=":
         return None
     digit, _ = digit_parts
-    scale = _decimal_digit_scale_expr(digit)
-    if (
-        scale is None
-        or not _is_floor_y_squared(relation.left)
-        or not _ast_equivalent(relation.right, scale)
+    inputs = _decimal_digit_inputs(digit)
+    if inputs is None:
+        return None
+    exponent, scale = inputs
+    if _floor_y_power(relation.left) != exponent or not _ast_equivalent(
+        relation.right, scale
     ):
         return None
 
-    if not math.isfinite(y.lo) or not math.isfinite(y.hi):
+    numerators = _floor_powers(y, exponent)
+    if numerators is None:
         return _BOOL_MAYBE
-    first_y = math.floor(y.lo)
-    last_y = math.floor(y.hi)
-    if last_y < first_y or last_y - first_y + 1 > 128:
-        return _BOOL_MAYBE
-    if max(abs(first_y), abs(last_y)) > 2**26:
-        return _BOOL_MAYBE
-
     scale_values = _decimal_digit_scale_constants(scale, x, y, ops)
     if scale_values is None or any(
         not value.is_integer() or value > 2**53 for value in scale_values
@@ -100,10 +108,9 @@ def _decimal_digit_scale_guard_relation(
         return _BOOL_MAYBE
     scales = tuple(int(value) for value in scale_values)
 
-    squares = tuple(integer_y * integer_y for integer_y in range(first_y, last_y + 1))
-    if min(squares) >= max(scales):
+    if min(numerators) >= max(scales):
         return _BOOL_TRUE
-    if max(squares) < min(scales):
+    if max(numerators) < min(scales):
         return _BOOL_FALSE
     return _BOOL_MAYBE
 
@@ -138,7 +145,7 @@ def _decimal_digit_relation_parts(
     constant = _constant_float(phase.left)
     if constant is None or not float(constant).is_integer():
         return None
-    if not _is_decimal_digit_expr(phase.right):
+    if _decimal_digit_inputs(phase.right) is None:
         return None
 
     constant_parity = int(constant) % 2
@@ -169,14 +176,14 @@ def _decimal_digit_mask_parts(node: ast.AST) -> tuple[ast.AST, int] | None:
             or _constant_float(power_node.left) != 2.0
             or not isinstance(power_node.right, ast.UnaryOp)
             or not isinstance(power_node.right.op, ast.USub)
-            or not _is_decimal_digit_expr(power_node.right.operand)
+            or _decimal_digit_inputs(power_node.right.operand) is None
         ):
             continue
         return power_node.right.operand, int(constant)
     return None
 
 
-def _is_decimal_digit_expr(node: ast.AST) -> bool:
+def _decimal_digit_inputs(node: ast.AST) -> tuple[int, ast.expr] | None:
     if (
         not isinstance(node, ast.Call)
         or not isinstance(node.func, ast.Name)
@@ -184,21 +191,46 @@ def _is_decimal_digit_expr(node: ast.AST) -> bool:
         or len(node.args) != 1
         or node.keywords
     ):
-        return False
+        return None
+    parts = _mod_call_parts(node.args[0])
+    if parts is None:
+        return None
+    phase, modulus = parts
+    if (
+        _constant_float(modulus) != 10.0
+        or not isinstance(phase, ast.BinOp)
+        or not isinstance(phase.op, ast.Div)
+    ):
+        return None
+    exponent = _floor_y_power(phase.left)
+    return None if exponent is None else (exponent, phase.right)
 
-    mod_parts = _mod_call_parts(node.args[0])
-    if mod_parts is None:
-        return False
-    phase, modulus_node = mod_parts
-    modulus = _constant_float(modulus_node)
-    if modulus != 10.0:
-        return False
 
-    return (
-        isinstance(phase, ast.BinOp)
-        and isinstance(phase.op, ast.Div)
-        and _is_floor_y_squared(phase.left)
-    )
+def _floor_y_power(node: ast.AST) -> int | None:
+    if (
+        not isinstance(node, ast.BinOp)
+        or not isinstance(node.op, ast.Pow)
+        or not isinstance(node.left, ast.Call)
+        or not isinstance(node.left.func, ast.Name)
+        or node.left.func.id != "floor"
+        or len(node.left.args) != 1
+        or node.left.keywords
+        or not _is_name(node.left.args[0], "y")
+    ):
+        return None
+    exponent = _constant_float(node.right)
+    return int(exponent) if exponent in (2.0, 3.0) else None
+
+
+def _floor_powers(y: _CInterval, exponent: int) -> tuple[int, ...] | None:
+    if not math.isfinite(y.lo) or not math.isfinite(y.hi):
+        return None
+    first, last = math.floor(y.lo), math.floor(y.hi)
+    # Bound the discrete cover and keep every power exactly representable.
+    limit = 2**26 if exponent == 2 else 2**17
+    if last < first or last - first >= 128 or max(abs(first), abs(last)) > limit:
+        return None
+    return tuple(n**exponent for n in range(first, last + 1))
 
 
 def _decimal_digit_possible_values(
@@ -207,33 +239,27 @@ def _decimal_digit_possible_values(
     y: _CInterval,
     ops: _IntervalOps,
 ) -> set[int] | None:
-    scale = _decimal_digit_scale_expr(digit)
-    if scale is None:
+    inputs = _decimal_digit_inputs(digit)
+    if inputs is None:
         return None
-
-    if not math.isfinite(y.lo) or not math.isfinite(y.hi):
+    exponent, scale = inputs
+    numerators = _floor_powers(y, exponent)
+    if numerators is None:
         return None
-    first_y = math.floor(y.lo)
-    last_y = math.floor(y.hi)
-    if last_y < first_y or last_y - first_y + 1 > 128:
-        return None
-    # Keep integer squares exactly representable as doubles. Larger inputs
-    # fall back to the conservative general evaluator instead of guessing.
-    if max(abs(first_y), abs(last_y)) > 2**26:
-        return None
-
     scale_values = _decimal_digit_scale_constants(scale, x, y, ops)
     if scale_values is None:
         return None
     digits: set[int] = set()
     for value in scale_values:
-        for integer_y in range(first_y, last_y + 1):
-            square_integer = integer_y * integer_y
-            if value.is_integer() and value <= 2**53:
-                digits.add((square_integer // int(value)) % 10)
-                continue
-            square = ops.point(float(square_integer))
-            quotient = ops.div(square, ops.point(value))
+        if value.is_integer() and value <= 2**53:
+            # floor(mod(q, 10)) = floor(q) mod 10, including negative cubes.
+            divisor = int(value)
+            digits.update((n // divisor) % 10 for n in numerators)
+            continue
+        if exponent != 2:
+            return None
+        for numerator in numerators:
+            quotient = ops.div(ops.point(float(numerator)), ops.point(value))
             if (
                 ops.is_empty(quotient)
                 or not math.isfinite(quotient.lo)
@@ -274,28 +300,3 @@ def _decimal_digit_scale_constants(
             return None
         constants.append(value)
     return tuple(constants)
-
-
-def _decimal_digit_scale_expr(digit: ast.AST) -> ast.AST | None:
-    if not _is_decimal_digit_expr(digit):
-        return None
-    assert isinstance(digit, ast.Call)
-    mod_parts = _mod_call_parts(digit.args[0])
-    assert mod_parts is not None
-    phase, _ = mod_parts
-    assert isinstance(phase, ast.BinOp)
-    return phase.right
-
-
-def _is_floor_y_squared(node: ast.AST) -> bool:
-    return (
-        isinstance(node, ast.BinOp)
-        and isinstance(node.op, ast.Pow)
-        and isinstance(node.left, ast.Call)
-        and isinstance(node.left.func, ast.Name)
-        and node.left.func.id == "floor"
-        and len(node.left.args) == 1
-        and not node.left.keywords
-        and _is_name(node.left.args[0], "y")
-        and _constant_float(node.right) == 2.0
-    )
