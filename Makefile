@@ -193,6 +193,7 @@ test-evaluation: $(SHARED_LIB)
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_chord_search.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_cosine_crossings.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_separable_inequality.py
+	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_sine_regions.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_decimal_digits.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_ray_reflection.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_formula_reflection.py

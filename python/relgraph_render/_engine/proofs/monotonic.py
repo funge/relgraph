@@ -15,6 +15,8 @@ from ..evaluation.context import (
     _RELATION_ABSENCE_CACHE_MAX_ENTRIES,
 )
 from ..formulas.model import (
+    _Formula,
+    _ast_equivalent,
     _expression_cache_key,
     _EXACT_DECIMAL_NUMERATOR_ATTR,
     _EXACT_DECIMAL_DENOMINATOR_ATTR,
@@ -25,6 +27,7 @@ from ..intervals.core import (
     _interval_cache_key,
     _bool_is_true,
     _BOOL_FALSE,
+    _BOOL_MAYBE,
     _BOOL_TRUE,
 )
 from ..intervals.kernel import _CBoolInterval, _CInterval
@@ -227,6 +230,79 @@ def _monotonic_evaluate(
             return None
         values.append(result)
     return tuple(values[index] for index in plan.outputs)
+
+
+def _sine_product(side: ast.expr) -> ast.BinOp | None:
+    if not (
+        isinstance(side, ast.Call)
+        and isinstance(side.func, ast.Name)
+        and side.func.id == "sin"
+        and not side.keywords
+        and len(side.args) == 1
+        and isinstance(side.args[0], ast.BinOp)
+        and isinstance(side.args[0].op, ast.Mult)
+    ):
+        return None
+    for index, node in enumerate(ast.walk(side)):
+        if index >= 32 or isinstance(node, ast.Constant):
+            return None
+    return side.args[0]
+
+
+def _sine_region_plan(formula: _Formula) -> _MonotonicPlan | None:
+    """Factor two phases only within the total, division-free grammar."""
+    if len(formula.alternatives) != 1 or len(formula.alternatives[0]) != 1:
+        return None
+    relation = formula.alternatives[0][0]
+    if relation.operator not in {"<", ">"}:
+        return None
+    left, right = _sine_product(relation.left), _sine_product(relation.right)
+    if left is None or right is None:
+        return None
+    if relation.operator == "<":
+        left, right = right, left
+    for f, u in ((left.left, left.right), (left.right, left.left)):
+        for g, v in ((right.left, right.right), (right.right, right.left)):
+            if (
+                isinstance(f, ast.BinOp)
+                and isinstance(g, ast.BinOp)
+                and isinstance(f.op, ast.Sub)
+                and isinstance(g.op, ast.Sub)
+                and _ast_equivalent(f.left, g.right)
+                and _ast_equivalent(f.right, g.left)
+            ):
+                v = ast.UnaryOp(ast.USub(), v)
+            elif not _ast_equivalent(f, g):
+                continue
+            return _monotonic_expression_plan(
+                (f, ast.BinOp(u, ast.Sub(), v), ast.BinOp(u, ast.Add(), v)),
+                allow_division=False,
+            )
+    return None
+
+
+def _sine_region_bound(
+    plan: _MonotonicPlan, x: _CInterval, y: _CInterval, ops: _IntervalOps
+) -> _CBoolInterval:
+    # sin(f*u) - sin(f*v) = 2 sin(f*(u-v)/2) cos(f*(u+v)/2).
+    # No division by f or sign assumptions, including when f vanishes.
+    values = _monotonic_evaluate(plan, x, y, ops, derivatives=False, cooperative=True)
+    if values is None:
+        return _BOOL_MAYBE
+    (factor,), (difference,), (total,) = values
+    ops.cooperate()
+    half = ops.mul(factor, ops.point(0.5))
+    a, b = ops.mul(half, difference), ops.mul(half, total)
+    if not _mean_value_finite(a) or not _mean_value_finite(b):
+        return _BOOL_MAYBE
+    ops.cooperate()
+    residual = ops.mul(ops.sin(a), ops.cos(b))
+    if _mean_value_finite(residual):
+        if residual.hi <= 0.0:
+            return _BOOL_FALSE
+        if residual.lo > 0.0:
+            return _BOOL_TRUE
+    return _BOOL_MAYBE
 
 
 def _monotonic_upper_bound(
