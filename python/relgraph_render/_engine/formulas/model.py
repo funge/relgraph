@@ -582,46 +582,45 @@ def _call_arguments(node: ast.AST, name: str, arity: int) -> list[ast.expr] | No
     return None
 
 
-def _is_quarter_centered_mod_wave(node: ast.expr) -> bool:
+def _quarter_wave_phase(node: ast.expr) -> ast.expr | None:
     if not (
         isinstance(node, ast.BinOp)
         and isinstance(node.op, ast.Sub)
         and _constant_integer(node.right) == 1
     ):
-        return False
+        return None
     outer = _call_arguments(node.left, "abs", 1)
     if outer is None:
-        return False
+        return None
     center = outer[0]
     if not (
         isinstance(center, ast.BinOp)
         and isinstance(center.op, ast.Sub)
         and _constant_integer(center.right) == 2
     ):
-        return False
+        return None
     args = _call_arguments(center.left, "mod", 2)
-    return (
-        args is not None
-        and _constant_integer(args[1]) == 4
-        and _is_total_mod_wave_phase(args[0])
-    )
+    if args is not None and _constant_integer(args[1]) == 4 and _is_total_mod_wave_phase(args[0]):
+        return args[0]
+    return None
 
 
-def _is_bounded_mod_wave_sum(u: ast.expr) -> bool:
+def _bounded_mod_wave_phases(u: ast.expr) -> tuple[ast.expr, ...] | None:
     # Each abs(mod(p,4)-2)-1 lies in [-1,1]. Admit at most three terms.
     pending = [u]
-    count = 0
+    phases = []
     while pending:
         term = pending.pop()
         if isinstance(term, ast.BinOp) and isinstance(term.op, ast.Add):
             pending.extend((term.left, term.right))
-            if count + len(pending) > 3:
-                return False
-        elif not _is_quarter_centered_mod_wave(term):
-            return False
+            if len(phases) + len(pending) > 3:
+                return None
         else:
-            count += 1
-    return True
+            phase = _quarter_wave_phase(term)
+            if phase is None:
+                return None
+            phases.append(phase)
+    return tuple(phases)
 
 
 def _bounded_triangle_wave_replacement(node: ast.Call) -> ast.expr | None:
@@ -653,9 +652,9 @@ def _bounded_triangle_wave_replacement(node: ast.Call) -> ast.expr | None:
         and shifted_rem is not None
         and _constant_integer(reflected_rem[1]) == 4
         and _constant_integer(shifted_rem[1]) == 4
-        and _is_bounded_mod_wave_sum(u)
-        and _is_bounded_mod_wave_sum(reflected_rem[0])
-        and _is_bounded_mod_wave_sum(shifted_rem[0])
+        and _bounded_mod_wave_phases(u) is not None
+        and _bounded_mod_wave_phases(reflected_rem[0]) is not None
+        and _bounded_mod_wave_phases(shifted_rem[0]) is not None
         and _ast_equivalent(u, reflected_rem[0])
         and _ast_equivalent(u, shifted_rem[0])
     ):

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
 
+import ast
 from typing import cast
 
 from time import (
@@ -289,6 +290,32 @@ def _formula_has_periodic_phase_sample_solution(
     return False
 
 
+def _diagonal_product_witness(
+    formula: _Formula, x: _CInterval, y: _CInterval, ops: _IntervalOps
+) -> bool:
+    # Two factors may have compatible signs only near x = y. Tupper §4.2.4
+    # needs one contained point satisfying the entire original comparison.
+    lo, hi = max(x.lo, y.lo), min(x.hi, y.hi)
+    if not lo < hi or not _finite_nonempty_coordinates(x, y):
+        return False
+    if len(formula.alternatives) != 1:
+        return False
+    alternative = formula.alternatives[0]
+    if len(alternative) != 1:
+        return False
+    relation = alternative[0]
+    if relation.operator not in {"<", ">"} or not any(
+        isinstance(side, ast.BinOp) and isinstance(side.op, ast.Mult)
+        for side in (relation.left, relation.right)
+    ):
+        return False
+    value = lo * 0.5 + hi * 0.5
+    if not (x.lo <= value <= x.hi and y.lo <= value <= y.hi):
+        return False
+    ops.cooperate()
+    return _formula_point_sample_satisfies(formula, ops, value, value)
+
+
 def _formula_has_subpixel_sample_solution(
     self: _Formula,
     x: _CInterval,
@@ -302,6 +329,8 @@ def _formula_has_subpixel_sample_solution(
         _formula_point_sample_satisfies(self, ops, x_value, y_value)
         for x_value, y_value in _chart_sample_points(chart)
     ):
+        return True
+    if _diagonal_product_witness(self, x, y, ops):
         return True
     return _exact_affine_guard_witness(self, x, y, ops).point is not None
 

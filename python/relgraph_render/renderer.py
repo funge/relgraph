@@ -43,6 +43,7 @@ from relgraph_render._engine.rendering.adaptive_columns import (
     _adaptive_column_eligible,
     _adaptive_column_step,
 )
+from relgraph_render._engine.proofs.wave_regions import _wave_region_bound, _wave_region_plan
 from relgraph_render._engine.proofs.monotonic import _sine_region_bound, _sine_region_plan
 from relgraph_render._engine.proofs.separable_inequality import (
     _SparseTileBatch,
@@ -428,6 +429,11 @@ class ProgressiveRenderer:
                     self._trig_phase_proof = phase_proof
         self._sine_region_plan = (
             _sine_region_plan(self.formula)
+            if preview and self._trig_phase_proof is None
+            else None
+        )
+        self._wave_region_plan = (
+            _wave_region_plan(self.formula)
             if preview and self._trig_phase_proof is None
             else None
         )
@@ -4604,22 +4610,27 @@ class ProgressiveRenderer:
                 proof_y
             )
             can_prove_existence = allow_existence_proof and has_witness
-            if self._sine_region_plan is not None and profile_source in (
-                "region", "region_pixel"
-            ):
+            if profile_source in ("region", "region_pixel"):
                 # Tupper §4.4.1. Only a uniform outer bound settles a region.
                 # Split a miss or hand the original pixel to rich refinement.
-                relation = _sine_region_bound(self._sine_region_plan, x, y, self.ops)
-                direct = _cells.interval_cell_state(relation, has_witness=has_witness)
-                if direct is _cells.BoxClassificationState.ABSENT:
-                    state = Ternary.ABSENT
-                elif direct is _cells.BoxClassificationState.PRESENT:
-                    state = Ternary.PRESENT
-                else:
-                    state = Ternary.UNDECIDED
-                self._record_classification(state)
-                proof_path = f"sine_region_{state.name.lower()}"
-                return state
+                bound = None
+                if self._sine_region_plan is not None:
+                    bound = _sine_region_bound(self._sine_region_plan, x, y, self.ops)
+                    family = "sine"
+                elif self._wave_region_plan is not None:
+                    bound = _wave_region_bound(self._wave_region_plan, x, y, self.ops)
+                    family = "wave"
+                if bound is not None:
+                    direct = _cells.interval_cell_state(bound, has_witness=has_witness)
+                    if direct is _cells.BoxClassificationState.ABSENT:
+                        state = Ternary.ABSENT
+                    elif direct is _cells.BoxClassificationState.PRESENT:
+                        state = Ternary.PRESENT
+                    else:
+                        state = Ternary.UNDECIDED
+                    self._record_classification(state)
+                    proof_path = f"{family}_region_{state.name.lower()}"
+                    return state
             if self._trig_phase_proof is not None:
                 phase = self._trig_phase_proof
                 wx = proof_x if can_prove_existence and not whole_cover_preview else None
