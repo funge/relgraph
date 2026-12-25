@@ -43,6 +43,7 @@ from relgraph_render._engine.rendering.adaptive_columns import (
     _adaptive_column_eligible,
     _adaptive_column_step,
 )
+from relgraph_render._engine.proofs.staggered import _staggered_grid, _grid_region_bound
 from relgraph_render._engine.proofs.wave_regions import _wave_region_bound, _wave_region_plan
 from relgraph_render._engine.proofs.monotonic import _sine_region_bound, _sine_region_plan
 from relgraph_render._engine.proofs.separable_inequality import (
@@ -434,6 +435,11 @@ class ProgressiveRenderer:
         )
         self._wave_region_plan = (
             _wave_region_plan(self.formula)
+            if preview and self._trig_phase_proof is None
+            else None
+        )
+        self._staggered_grid = (
+            _staggered_grid(self.formula)
             if preview and self._trig_phase_proof is None
             else None
         )
@@ -4620,6 +4626,9 @@ class ProgressiveRenderer:
                 elif self._wave_region_plan is not None:
                     bound = _wave_region_bound(self._wave_region_plan, x, y, self.ops)
                     family = "wave"
+                elif self._staggered_grid is not None:
+                    bound = _grid_region_bound(self._staggered_grid, x, y, self.ops)
+                    family = "staggered"
                 if bound is not None:
                     direct = _cells.interval_cell_state(bound, has_witness=has_witness)
                     if direct is _cells.BoxClassificationState.ABSENT:
