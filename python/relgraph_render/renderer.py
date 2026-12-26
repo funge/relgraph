@@ -52,6 +52,7 @@ from relgraph_render._engine.proofs.separable_inequality import (
     _separable_batches,
     _separable_inequality,
 )
+from relgraph_render._engine.proofs.remainder_waves import _remainder_waves
 from relgraph_render._engine.proofs.projected_sum import (
     _ProjectedSum,
     _projected_sum_directions,
@@ -434,12 +435,14 @@ class ProgressiveRenderer:
                 )
                 if scope is not _PhaseScope.DECLINED:
                     self._trig_phase_proof = phase_proof
+        self._remainder_waves = None
         self._projected_sum = None
         if (
             preview
             and self._trig_phase_proof is None
             and undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
         ):
+            self._remainder_waves = _remainder_waves(self.formula, self.ops)
             directions = _projected_sum_directions(self.formula)
             if directions is not None:
                 self._projected_sum = _ProjectedSum(directions, self.ops)
@@ -3149,8 +3152,11 @@ class ProgressiveRenderer:
                     raise
             if state == Ternary.UNDECIDED:
                 x_interval, y_interval = self._region_intervals(region)
-                allow_witness = phase_first or self._projected_sum is not None or (
-                    self._cosine_sections is not None and bool(self._cosine_sections.tables)
+                allow_witness = (
+                    phase_first
+                    or self._remainder_waves is not None
+                    or self._projected_sum is not None
+                    or (self._cosine_sections is not None and bool(self._cosine_sections.tables))
                 )
                 wx, wy = self._region_witness_intervals(region) if allow_witness else (None, None)
                 record_marker = self._classification_record_marker()
@@ -4641,31 +4647,36 @@ class ProgressiveRenderer:
                 proof_y
             )
             can_prove_existence = allow_existence_proof and has_witness
-            if self._projected_sum is not None and profile_source in (
+            plan = self._projected_sum or self._remainder_waves
+            if plan is not None and profile_source in (
                 "region", "region_pixel", "cheap_pixel", "cheap_region_pixel",
                 "early_region_preflight", "region_probe", "pixel_box",
             ):
                 witness = can_prove_existence and not whole_cover_preview
-                result = self._projected_sum.classify(
+                result = plan.classify(
                     x, y, proof_x if witness else None, proof_y if witness else None
                 )
                 if result == Ternary.PRESENT and not has_witness:
                     result = Ternary.UNDECIDED
+                min_width = 1 / 512 if self._projected_sum is not None else 1 / 65536
                 if result is not None and (
                     result != Ternary.UNDECIDED
                     or profile_source != "pixel_box"
                     # On a miss, let ordinary subdivision shrink the
-                    # interpolation error before trying rich refinement.
+                    # enclosure before trying rich refinement.
                     # Keep the fallback for finite budgets and small boxes.
                     or (
                         self.max_subdivision_depth is None
-                        and 1 / 512 < x.hi - x.lo <= 2
-                        and 1 / 512 < y.hi - y.lo <= 2
+                        and min_width < x.hi - x.lo <= 2
+                        and min_width < y.hi - y.lo <= 2
                     )
                 ):
                     state = result
                     self._record_classification(state)
-                    proof_path = f"projected_sum_{state.name.lower()}"
+                    family = (
+                        "projected_sum" if self._projected_sum is not None else "remainder_waves"
+                    )
+                    proof_path = f"{family}_{state.name.lower()}"
                     return state
             if self._cosine_sections is not None and profile_source in (
                 "region", "region_pixel", "cheap_pixel", "cheap_region_pixel",
