@@ -52,6 +52,7 @@ from relgraph_render._engine.proofs.separable_inequality import (
     _separable_batches,
     _separable_inequality,
 )
+from relgraph_render._engine.proofs.sector_chords import _sector_chords
 from relgraph_render._engine.proofs.remainder_waves import _remainder_waves
 from relgraph_render._engine.proofs.projected_sum import (
     _ProjectedSum,
@@ -435,6 +436,7 @@ class ProgressiveRenderer:
                 )
                 if scope is not _PhaseScope.DECLINED:
                     self._trig_phase_proof = phase_proof
+        self._sector_chords = None
         self._remainder_waves = None
         self._projected_sum = None
         if (
@@ -442,6 +444,7 @@ class ProgressiveRenderer:
             and self._trig_phase_proof is None
             and undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
         ):
+            self._sector_chords = _sector_chords(self.formula, self.bounds, self.ops)
             self._remainder_waves = _remainder_waves(self.formula, self.ops)
             directions = _projected_sum_directions(self.formula)
             if directions is not None:
@@ -1378,6 +1381,7 @@ class ProgressiveRenderer:
                 and self.width * self.height >= 4096
                 # Leave ordinary progress alone once 1/16 of the grid is settled.
                 and self._pixel_counts[Ternary.UNDECIDED] * 16 > self.width * self.height * 15
+                and self._sector_chords is None
                 and (equation := _guarded_chord_equation(self.formula)) is not None
             ):
                 # Reserve the lead for stalled previews and charge at most
@@ -1452,6 +1456,10 @@ class ProgressiveRenderer:
                         state = _classify_negative_constant_base_exponential_box(
                             negative_base, x, y, x, y, self.ops, False
                         )
+                    elif self._sector_chords is not None:
+                        state = self._sector_chords.classify(x, y)
+                        if state is None:
+                            state = Ternary.UNDECIDED
                     elif (
                         self._trig_phase_proof is not None
                         and (phase_state := self._trig_phase_proof.classify(x, y))
@@ -3154,6 +3162,7 @@ class ProgressiveRenderer:
                 x_interval, y_interval = self._region_intervals(region)
                 allow_witness = (
                     phase_first
+                    or self._sector_chords is not None
                     or self._remainder_waves is not None
                     or self._projected_sum is not None
                     or (self._cosine_sections is not None and bool(self._cosine_sections.tables))
@@ -4647,6 +4656,21 @@ class ProgressiveRenderer:
                 proof_y
             )
             can_prove_existence = allow_existence_proof and has_witness
+            if self._sector_chords is not None and profile_source in (
+                "region", "region_pixel", "region_probe", "early_region_preflight",
+                "cheap_pixel", "cheap_region_pixel", "pixel_box",
+            ):
+                witness = can_prove_existence and not whole_cover_preview
+                result = self._sector_chords.classify(
+                    x, y, proof_x if witness else None, proof_y if witness else None
+                )
+                if result is not None and (
+                    result != Ternary.UNDECIDED or profile_source != "pixel_box"
+                ):
+                    state = result
+                    self._record_classification(state)
+                    proof_path = f"sector_chords_{state.name.lower()}"
+                    return state
             plan = self._projected_sum or self._remainder_waves
             if plan is not None and profile_source in (
                 "region", "region_pixel", "cheap_pixel", "cheap_region_pixel",
