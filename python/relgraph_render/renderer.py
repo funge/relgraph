@@ -53,6 +53,7 @@ from relgraph_render._engine.proofs.separable_inequality import (
     _separable_inequality,
 )
 from relgraph_render._engine.proofs.cosine_crossings import (
+    _CosineSections,
     _crossing_witness_batches,
     _strict_cosine_product,
 )
@@ -649,6 +650,7 @@ class ProgressiveRenderer:
         self._foreground_search: Iterator[
             tuple[int, int] | list[tuple[int, int]] | _SparseTileBatch | None
         ] | None = None
+        self._cosine_sections: _CosineSections | None = None
         self._crossing_foreground = False
         self._separable_search = False
         self._separable_hits = 0
@@ -1382,8 +1384,9 @@ class ProgressiveRenderer:
                     self._crossing_foreground = True
                     self._foreground_limit = 3300
                     self._foreground_sample = 64
+                    self._cosine_sections = _CosineSections()
                     self._foreground_search = _crossing_witness_batches(
-                        factors, self._x_edges, self._y_edges, self._data
+                        factors, self._x_edges, self._y_edges, self._data, self._cosine_sections
                     )
                 elif (
                     self.undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
@@ -3133,12 +3136,15 @@ class ProgressiveRenderer:
                     raise
             if state == Ternary.UNDECIDED:
                 x_interval, y_interval = self._region_intervals(region)
-                wx, wy = self._region_witness_intervals(region) if phase_first else (None, None)
+                allow_witness = phase_first or (
+                    self._cosine_sections is not None and bool(self._cosine_sections.tables)
+                )
+                wx, wy = self._region_witness_intervals(region) if allow_witness else (None, None)
                 record_marker = self._classification_record_marker()
                 state = self._classify_box(
                     x_interval,
                     y_interval,
-                    allow_existence_proof=phase_first,
+                    allow_existence_proof=allow_witness,
                     witness_x=wx,
                     witness_y=wy,
                     allow_mod_phase_section_absence=False,
@@ -4622,6 +4628,21 @@ class ProgressiveRenderer:
                 proof_y
             )
             can_prove_existence = allow_existence_proof and has_witness
+            if self._cosine_sections is not None and profile_source in (
+                "region", "region_pixel", "cheap_pixel", "cheap_region_pixel",
+                "early_region_preflight",
+            ):
+                self.ops.cooperate()
+                inner = None
+                if can_prove_existence and not whole_cover_preview:
+                    inner = (proof_x.lo, proof_x.hi, proof_y.lo, proof_y.hi)
+                state = self._cosine_sections.classify((x.lo, x.hi, y.lo, y.hi), inner)
+                if state is not None:
+                    if state == Ternary.PRESENT and not has_witness:
+                        state = Ternary.UNDECIDED
+                    self._record_classification(state)
+                    proof_path = f"cosine_sections_{state.name.lower()}"
+                    return state
             if profile_source in ("region", "region_pixel"):
                 # Tupper §4.4.1. Only a uniform outer bound settles a region.
                 # Split a miss or hand the original pixel to rich refinement.

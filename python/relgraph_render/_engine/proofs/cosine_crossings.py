@@ -191,8 +191,56 @@ def _certifies_crossing(
     return found
 
 
+class _CosineSections:
+    """Session-local, complete tables for distinct projection directions."""
+
+    def __init__(self) -> None:
+        self.tables: tuple[tuple[int, _Roots], ...] = ()
+
+    def classify(self, outer: _Box, inner: _Box | None = None) -> Ternary | None:
+        if not self.tables:
+            return None
+        cover = _projections(outer, inf)
+        interior = None
+        if inner is not None:
+            a, b, c, d = inner
+            if outer[0] <= a < b <= outer[1] and outer[2] <= c < d <= outer[3]:
+                interior = _projections(inner, -inf)
+
+        # Tupper §§3.2.15, 4.4.1. In a gap between consecutive zeros,
+        # each cosine has constant sign, positive for the gap at zero.
+        negative = False
+        mixed = False
+        for axis, (lows, highs) in self.tables:
+            lo, hi = cover[axis]
+            if not highs[0] < lo <= hi < lows[-1]:
+                return None
+            first = bisect_left(highs, lo)
+            if first == bisect_right(lows, hi):
+                negative ^= bool((first - len(lows) // 2) & 1)
+                continue
+            if interior is None:
+                return Ternary.UNDECIDED
+            mixed = True
+            p, q = interior[axis]
+            j = bisect_right(lows, p)
+            if j < len(highs) and highs[j] < q:
+                # This simple zero cuts the open inner rectangle in a
+                # segment. Nonparallel zero lines meet it in finitely many
+                # points. Elsewhere on it the other factors keep their
+                # signs locally, so both strict product signs occur.
+                return Ternary.PRESENT
+        if mixed:
+            return Ternary.UNDECIDED
+        return Ternary.ABSENT if negative else Ternary.PRESENT
+
+
 def _crossing_witness_batches(
-    factors: Sequence[_Factor], xedges: _Edges, yedges: _Edges, data: Sequence[int]
+    factors: Sequence[_Factor],
+    xedges: _Edges,
+    yedges: _Edges,
+    data: Sequence[int],
+    sections: _CosineSections | None = None,
 ) -> Iterator[list[_Pixel]]:
     viewport = (xedges[0][0], xedges[-1][1], yedges[0][0], yedges[-1][1])
     if any(not -_MAX_COORDINATE <= t <= _MAX_COORDINATE for t in viewport):
@@ -217,6 +265,9 @@ def _crossing_witness_batches(
             total += length
             ends.append(total)
         yield []  # One bounded factor setup per quantum, cooperatively scheduled.
+    # Publish atomically after the existing per-factor setup quanta.
+    if sections is not None and len({axis for axis, _ in checked}) == len(checked):
+        sections.tables = tuple(checked)
     if not total:
         return
     width, height = len(xedges) - 1, len(yedges) - 1
