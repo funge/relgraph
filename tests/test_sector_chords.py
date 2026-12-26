@@ -27,6 +27,22 @@ def _example():
     return f"({u}-{a})*({d}-{b})=({c}-{a})*({v}-{b});abs({u})+abs({v})>1/3"
 
 
+def _additive(alternating, base=3):
+    u, v = "(mod(x,8)-4)", "(mod(y,8)-4)"
+    n = f"(floor(abs(x)/8)+floor(abs(y)/8)+{base})"
+    k = f"(2*{n})" if alternating else n
+    j = f"floor({k}/(2*pi)*atan2({v},{u}))"
+
+    def vertex(index):
+        r = f"(1/2+mod({index},2))*" if alternating else ""
+        phase = f"(2*pi*{index}/{k})"
+        return f"{r}cos{phase}", f"{r}sin{phase}"
+
+    a, b = vertex(j)
+    c, d = vertex(f"({j}+1)")
+    return f"({u}-{a})*({d}-{b})=({c}-{a})*({v}-{b});abs({u})+abs({v})>1/2"
+
+
 _SOURCE = _example()
 
 
@@ -106,3 +122,64 @@ class SectorChordTests(unittest.TestCase):
         self.ops._cooperative_control = None
         self.assertEqual(self.plan.tile.cache_info().currsize, 0)
         self.assertEqual(len(self.plan.tile(0, 0)), 4)
+
+    def test_additive_counts_on_negative_tiles(self):
+        for alternating in (False, True):
+            plan = self.compile(_additive(alternating, base=5))
+            for col, row, n in ((0, 0, 5), (-1, -1, 5), (-2, 0, 6), (1, -2, 7)):
+                self.assertEqual(len(plan.tile(col, row)), n * (2 if alternating else 1))
+            for x, y in ((-8, 4), (-4, -4), (4, 0), (0, 0)):
+                a, b = self.ops.make(x - .1, x + .1), self.ops.make(y - .1, y + .1)
+                self.assertEqual(plan.classify(a, b, a, b), Ternary.ABSENT)
+
+    def test_open_crossing_survives_one_excluded_point(self):
+        # The triangle midpoint and the even vertex both fail the
+        # strict guard. A rectangle around either contains nearby solutions.
+        y = self.ops.make(3.99, 4.01)
+        for alternating, coordinate in ((False, 3.5), (True, 4.5)):
+            plan = self.compile(_additive(alternating))
+            x = self.ops.make(coordinate - .01, coordinate + .01)
+            self.assertEqual(plan.classify(x, y), Ternary.UNDECIDED)
+            self.assertEqual(plan.classify(x, y, x, y), Ternary.PRESENT)
+            for inward in (
+                self.ops.point(coordinate),
+                self.ops.make(math.nextafter(coordinate, math.inf), coordinate),
+                self.ops.make(coordinate - .1, coordinate + .1),
+            ):
+                self.assertEqual(plan.classify(x, y, inward, y), Ternary.UNDECIDED)
+            # A touch on the outward boundary cannot certify an open crossing.
+            left = self.ops.make(coordinate - .01, coordinate)
+            self.assertNotEqual(plan.classify(left, y, left, y), Ternary.PRESENT)
+
+    def test_negative_odd_index_keeps_outer_radius(self):
+        plan = self.compile(_additive(True))
+        # j=-1 and j=5 share the same radius, as do j=-3 and j=3.
+        for angle in (-math.pi / 3, -math.pi):
+            for r, expected in ((1.5, Ternary.PRESENT), (.5, Ternary.ABSENT)):
+                u, v = -4 + r * math.cos(angle), -4 + r * math.sin(angle)
+                x, y = self.ops.make(u - .01, u + .01), self.ops.make(v - .01, v + .01)
+                self.assertEqual(plan.classify(x, y, x, y), expected)
+
+    def test_additive_rejects_inconsistent_parity_and_partial_domains(self):
+        source = _additive(True)
+        for old, new in (
+            ("2*(floor", "3*(floor"),
+            ("+3)", "+2)"),
+            ("+1),2)", "+2),2)"),
+            (",2)", ",3)"),
+            ("1/2+", "0/2+"),
+            ("1/2+", "3/1+"),
+            ("1/2+", "1.00000000000000001/2+"),
+            ("2*pi", "2.00000000000000001*pi"),
+            ("mod(", "fmod("),
+        ):
+            with self.subTest(old=old, new=new):
+                self.assertIn(old, source)
+                self.assertIsNone(self.compile(source.replace(old, new)))
+        for alternating in (False, True):
+            s = _additive(alternating)
+            for bad in (
+                s.replace(">1/2", ">3/5"), s.replace(">1/2", ">=1/2"),
+                s.replace("cos(", "sin(", 1), s + ";1/x=1/x", s + " or x=0",
+            ):
+                self.assertIsNone(self.compile(bad))
