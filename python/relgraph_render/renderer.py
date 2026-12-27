@@ -52,6 +52,7 @@ from relgraph_render._engine.proofs.separable_inequality import (
     _separable_batches,
     _separable_inequality,
 )
+from relgraph_render._engine.proofs.radial_comparisons import _radial_comparison
 from relgraph_render._engine.proofs.sector_chords import _sector_chords
 from relgraph_render._engine.proofs.remainder_waves import _remainder_waves
 from relgraph_render._engine.proofs.projected_sum import (
@@ -457,6 +458,12 @@ class ProgressiveRenderer:
         self._wave_region_plan = (
             _wave_region_plan(self.formula)
             if preview and self._trig_phase_proof is None
+            else None
+        )
+        self._radial_comparison = (
+            _radial_comparison(self.formula, self._wave_region_plan, self.ops)
+            if preview and self._trig_phase_proof is None
+            and undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
             else None
         )
         self._sign_union = (
@@ -1456,6 +1463,16 @@ class ProgressiveRenderer:
                         state = _classify_negative_constant_base_exponential_box(
                             negative_base, x, y, x, y, self.ops, False
                         )
+                    elif (
+                        self._radial_comparison is not None
+                        and (uniform := self._radial_comparison.classify(x, y)) is not None
+                    ):
+                        # Tupper §4.4.1. No point proposal on a preview tile.
+                        state = uniform
+                        if state == Ternary.PRESENT:
+                            wx, wy = self._region_witness_intervals(region)
+                            if self.ops.is_empty(wx) or self.ops.is_empty(wy):
+                                state = Ternary.UNDECIDED
                     elif self._sector_chords is not None:
                         state = self._sector_chords.classify(x, y)
                         if state is None:
@@ -3163,6 +3180,7 @@ class ProgressiveRenderer:
                 allow_witness = (
                     phase_first
                     or self._sector_chords is not None
+                    or self._radial_comparison is not None
                     or self._remainder_waves is not None
                     or self._projected_sum is not None
                     or (self._cosine_sections is not None and bool(self._cosine_sections.tables))
@@ -4671,7 +4689,7 @@ class ProgressiveRenderer:
                     self._record_classification(state)
                     proof_path = f"sector_chords_{state.name.lower()}"
                     return state
-            plan = self._projected_sum or self._remainder_waves
+            plan = self._projected_sum or self._remainder_waves or self._radial_comparison
             if plan is not None and profile_source in (
                 "region", "region_pixel", "cheap_pixel", "cheap_region_pixel",
                 "early_region_preflight", "region_probe", "pixel_box",
@@ -4698,7 +4716,8 @@ class ProgressiveRenderer:
                     state = result
                     self._record_classification(state)
                     family = (
-                        "projected_sum" if self._projected_sum is not None else "remainder_waves"
+                        "projected_sum" if self._projected_sum is not None
+                        else "radial" if self._radial_comparison is not None else "remainder_waves"
                     )
                     proof_path = f"{family}_{state.name.lower()}"
                     return state

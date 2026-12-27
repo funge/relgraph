@@ -195,6 +195,7 @@ test-evaluation: $(SHARED_LIB)
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_projected_sum.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_remainder_waves.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_sector_chords.py
+	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_radial_comparisons.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_separable_inequality.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_sine_regions.py
 	RELGRAPH_TEST_LIBRARY="$(abspath $(SHARED_LIB))" PYTHONPATH="$(abspath $(KERNEL_ROOT)/python)" python3 -m unittest discover -s "$(KERNEL_ROOT)/tests" -p test_product_waves.py
