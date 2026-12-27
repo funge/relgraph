@@ -19,6 +19,10 @@ def _periodic():
     return f"2/pi*atan(y/abs(x)*sin(3/5*sqrt(x**2+y**2))**(1/9))<max(min({m},2-{m}),{m}-4)"
 
 
+def _divisor(right="2*gcd(x-y+3,3)-2"):
+    return f"2/pi*atan(y/abs(x)*sin(3/5*sqrt(x**2+y**2))**(1/9))<{right}"
+
+
 def _signed():
     def sign(s):
         return f"(ceil(min(1,max(0,{s})))-ceil(min(1,max(0,-{s}))))"
@@ -41,7 +45,7 @@ class RadialComparisonTests(unittest.TestCase):
         return _radial_comparison(formula, _wave_region_plan(formula), self.ops)
 
     def test_require_strict_single_comparison_and_exact_radius(self):
-        for source in (_periodic(), _signed()):
+        for source in (_periodic(), _signed(), _divisor()):
             for other in (
                 source + ";x>0", source + " or y=0", source.replace("<", "<="),
                 source.replace("x**2", "x**3"), source.replace("y**2", "y**2.0000000000000001"),
@@ -65,6 +69,74 @@ class RadialComparisonTests(unittest.TestCase):
                 with self.subTest(old=old):
                     self.assertIn(old, original)
                     self.assertIsNone(self.compile(original.replace(old, new)))
+
+    def test_affine_divisor_structure(self):
+        source = _divisor()
+        self.assertIsNotNone(self.compile(source))
+        for other in (
+            source.replace("x-y", "x+y"), source.replace("gcd", "lcm"),
+            source.replace("3,3", "3,y"), source.replace("3,3", "3,0"),
+            source.replace("3,3", "3,3.00000000000000001"),
+            source.replace("3,3", "3,80"), source.replace("-2", "-1"),
+            source.replace("1/9", "1/8"), source.replace("abs(x)", "x"),
+        ):
+            self.assertNotEqual(source, other)
+            self.assertIsNone(self.compile(other), other)
+
+    def test_affine_divisor_exact_sections(self):
+        # Independently enumerate reduced fractions, including negative
+        # indices and singleton intersections with the excluded axis.
+        plan = self.compile(_divisor())
+        values = {Fraction(n, q) for q in range(1, 6) for n in range(-4*q, 6*q)}
+        for i in range(-10, 11, 2):
+            for j in range(-8, 9, 2):
+                for w, h in ((0, 0), (1, 0), (0, 2), (1, 2), (5, 6)):
+                    x = self.ops.make(i/2, (i+w)/2)
+                    y = self.ops.make(j/2, (j+h)/2)
+                    best = None
+                    for v in values:
+                        shift = 3*v - 3
+                        lo = max(x.lo, Fraction(y.lo) + shift)
+                        hi = min(x.hi, Fraction(y.hi) + shift)
+                        if lo <= hi and not lo == hi == 0:
+                            threshold = Fraction(6, v.denominator) - 2
+                            best = threshold if best is None else max(best, threshold)
+                    result = plan.maximum(x, y)
+                    if best is None:
+                        self.assertIsNone(result)
+                    else:
+                        self.assertLessEqual(result.lo, best)
+                        self.assertGreaterEqual(result.hi, best)
+                        self.assertLess(result.hi - result.lo, 1e-12)
+
+    def test_nonrepresentable_section_needs_inward_ownership(self):
+        plan = self.compile(_divisor("5*gcd(x-y+5,2)-2"))
+        # The line x-y = 1/3 gives a threshold of 4/3. Neither of
+        # the adjacent binary64 coordinates is itself a witness.
+        a = 1/3
+        b = math.nextafter(a, 1)
+        x, y = self.ops.make(a, b), self.ops.point(0)
+        self.assertEqual(plan.classify(x, y), Ternary.UNDECIDED)
+        self.assertEqual(plan.classify(x, y, x, y), Ternary.PRESENT)
+        for bad in (self.ops.point(a), self.ops.point(b), self.ops.make(b, a), self.ops.point(2)):
+            self.assertEqual(plan.classify(x, y, bad, y), Ternary.UNDECIDED)
+        for single in (self.ops.point(a), self.ops.point(b)):
+            self.assertEqual(plan.classify(single, y, single, y), Ternary.ABSENT)
+
+    def test_divisor_axis_and_strict_tie(self):
+        plan = self.compile(_divisor())
+        zero, one = self.ops.point(0), self.ops.point(1)
+        # gcd(4,3) = 1 and atan(0) = 0.
+        self.assertEqual(plan.classify(one, zero, one, zero), Ternary.ABSENT)
+        small = self.ops.make(0, 1/16)
+        self.assertEqual(plan.classify(zero, small, zero, small), Ternary.ABSENT)
+        self.assertEqual(plan.classify(small, zero, small, zero), Ternary.ABSENT)
+        self.assertEqual(plan.classify(small, small, small, small), Ternary.PRESENT)
+        # Only the corner x=y=1 supplies the maximum.
+        x = self.ops.make(1, 1.01)
+        y = self.ops.make(0.99, 1)
+        self.assertEqual(plan.classify(x, y, x, y), Ternary.PRESENT)
+        self.assertEqual(plan.classify(x, y, self.ops.point(1.01), y), Ternary.UNDECIDED)
 
     def test_perimeter_includes_exact_remainders_and_cuts(self):
         for i in range(-16, 17):
@@ -114,7 +186,7 @@ class RadialComparisonTests(unittest.TestCase):
 
         self.ops._cooperative_control = interrupt
         zero = self.ops.point(0)
-        for plan in (self.periodic, self.signed):
+        for plan in (self.periodic, self.signed, self.compile(_divisor())):
             with self.assertRaises(InterruptedError):
                 plan.classify(zero, zero)
         self.ops._cooperative_control = None

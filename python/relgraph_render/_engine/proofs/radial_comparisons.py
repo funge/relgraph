@@ -56,6 +56,16 @@ def _radial_comparison(
             return _PeriodicDistance(ops, a, b, q, d)
         return None
 
+    if matches(rel.right, "C*gcd(x-y+K,U)-D"):
+        if not matches(rel.left, "2/pi*atan(y/abs(x)*sin(A/B*sqrt(x**2+y**2))**(1/9))"):
+            return None
+        a, b, c, k, u, d = (_rate(terms[key]) for key in "ABCKUD")
+        if a and b and c and k and u and d and d > 1:
+            limit = (c * u - 1) // (d - 1)
+            if 1 <= limit <= 32:
+                return _AffineDivisor(ops, a, b, c, k, u, d, limit)
+        return None
+
     def sign(value: str) -> str:
         return f"(ceil(min(1,max(0,{value})))-ceil(min(1,max(0,-{value}))))"
 
@@ -116,6 +126,98 @@ class _RadialComparison:
             u, v = max(points, key=lambda point: self.score(*point))
             if wx.lo <= u <= wx.hi and wy.lo <= v <= wy.hi:
                 if self.cover(ops.point(u), ops.point(v)) == Ternary.PRESENT:
+                    return Ternary.PRESENT
+        return Ternary.UNDECIDED
+
+
+class _AffineDivisor(_RadialComparison):
+    """Strict radial threshold against a fixed-unit real gcd."""
+
+    def __init__(
+        self, ops: _IntervalOps, a: int, b: int, c: int, k: int, u: int, d: int,
+        limit: int,
+    ) -> None:
+        super().__init__(ops)
+        self.rate = ops.div(ops.point(a), ops.point(b))
+        self.scale = ops.div(ops.point(2), ops.pi_multiple(1, 1))
+        self.shift = k
+        self.unit = u
+        # The scaled atan is in (-1,1) wherever defined. For a divisor
+        # u/q to work, (d-1)q < c*u. Include only these denominators.
+        self.thresholds = [
+            ops.div(ops.point(c * u - d * q), ops.point(q))
+            for q in range(1, limit + 1)
+        ]
+
+    def maximum(self, x: _CInterval, y: _CInterval) -> _CInterval | None:
+        """Largest relevant threshold attained with x != 0, or none."""
+        if x.lo == x.hi == 0:
+            return None
+        # Exact common dyadic units. A real line section can intersect
+        # the box without containing any binary64 point.
+        pairs = [v.as_integer_ratio() for v in (x.lo, x.hi, y.lo, y.hi)]
+        scale = max(d for _, d in pairs)
+        xl, xh, yl, yh = (n * (scale // den) for n, den in pairs)
+        unit = self.unit * scale
+        shift = self.shift * scale
+        lo, hi = xl - yh + shift, xh - yl + shift
+        # Tupper §4.9. The first q with q*(x-y+shift) = unit*n
+        # gives the greatest common real divisor, even for negative n.
+        for q, threshold in enumerate(self.thresholds, 1):
+            first = -((-lo * q) // unit)
+            last = (hi * q) // unit
+            if first > last:
+                continue
+            if xl <= 0 <= xh and first == last:
+                delta = unit * first - shift * q
+                # Clip q*x to the line. Only a singleton at zero fails.
+                if max(q * xl, q * yl + delta) == min(q * xh, q * yh + delta) == 0:
+                    continue
+            # With nonzero x extent, at most one parallel section can
+            # meet the rectangle exclusively on the excluded axis.
+            return threshold
+        return None
+
+    def left(self, x: _CInterval, y: _CInterval) -> _CInterval:
+        ops = self.ops
+        sine = ops.sin(ops.mul(self.rate, self.radius(x, y)))
+        numerator = ops.mul(y, ops.cbrt(ops.cbrt(sine)))
+        denominator = ops.abs(x)
+        if denominator.lo > 0:
+            return ops.mul(self.scale, ops.atan(ops.div(numerator, denominator)))
+        # For each sign, the largest |x| bounds the end nearer zero.
+        # The opposite end is bounded by the scaled atan limit.
+        z = ops.div(numerator, ops.point(denominator.hi))
+        v = ops.mul(self.scale, ops.atan(z))
+        return ops.make(
+            -1 if numerator.lo < 0 else v.lo, 1 if numerator.hi > 0 else v.hi
+        )
+
+    def classify(
+        self, x: _CInterval, y: _CInterval,
+        wx: _CInterval | None = None, wy: _CInterval | None = None,
+    ) -> Ternary | None:
+        if not (-1024 <= x.lo <= x.hi <= 1024 and -1024 <= y.lo <= y.hi <= 1024):
+            return None
+        self.ops.cooperate()
+        bound = self.maximum(x, y)
+        if bound is None:
+            return Ternary.ABSENT
+        left = self.left(x, y) if bound.lo < 1 else None
+        if left is not None and left.lo >= bound.hi:
+            return Ternary.ABSENT
+        if wx is not None and wy is not None and (
+            x.lo <= wx.lo <= wx.hi <= x.hi and y.lo <= wy.lo <= wy.hi <= y.hi
+        ):
+            # Tupper §4.2.4. Only the inward rectangle can supply a hit.
+            if wx.lo != x.lo or wx.hi != x.hi or wy.lo != y.lo or wy.hi != y.hi:
+                bound = self.maximum(wx, wy)
+            if bound is not None:
+                if bound.lo >= 1:
+                    return Ternary.PRESENT
+                if left is None:
+                    left = self.left(x, y)
+                if left.hi < bound.lo:
                     return Ternary.PRESENT
         return Ternary.UNDECIDED
 
