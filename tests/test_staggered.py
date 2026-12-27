@@ -8,6 +8,7 @@ from fractions import Fraction
 from relgraph_render._engine.evaluation.context import _IntervalOps
 from relgraph_render._engine.formulas.model import parse_formula
 from relgraph_render._engine.intervals.core import _bool_is_false, _bool_is_true
+from relgraph_render._engine.proofs.radial_comparisons import _radial_comparison, _strict
 from relgraph_render._engine.proofs.staggered import (
     _grid_distance,
     _grid_region_bound,
@@ -22,6 +23,12 @@ def grid(k):
     return f"(({p}-floor({p})-1/2)^2+({q}-floor({q})-1/2)^2)"
 
 
+def wave(reverse=False):
+    r = "sqrt(x^2+y^2)"
+    shift = f"floor({r}/pi)*pi" if reverse else f"pi*floor({r}/pi)"
+    return f"mod(2*{r},2*pi)+pi*sin(atan2(y,x)+{shift})+pi"
+
+
 def sections(lo, hi):
     for i in range(math.floor(lo), math.floor(hi) + 1):
         a = max(lo, i) - i - Fraction(1, 2)
@@ -33,6 +40,82 @@ def sections(lo, hi):
 class StaggeredTests(unittest.TestCase):
     def setUp(self):
         self.ops = _IntervalOps(os.environ["RELGRAPH_TEST_LIBRARY"])
+
+    def radial(self, source):
+        formula = parse_formula(source, optimize_for_rendering=True)
+        return _radial_comparison(formula, None, self.ops, _staggered_grid(formula))
+
+    def test_radial_admission(self):
+        source = f"{wave()}>6*pi*{grid(4)}"
+        self.assertIsNotNone(self.radial(source))
+        for other in (
+            source.replace(">", ">="),
+            source + ";1/x=1/x",
+            source + " or y=1",
+            source.replace("atan2(y,x)", "atan2(x,y)"),
+            source.replace("2*pi", "3*pi"),
+            source.replace("mod(", "fmod("),
+            source.replace("x^2", "x^3", 1),
+            source.replace("y^2", "y^2.00000000000000001"),
+            source.replace("floor(sqrt", "ceil(sqrt"),
+            source.replace("6*pi", "6"),
+            source.replace("6*pi", "6.00000000000000001*pi"),
+            source.replace("4*y", "3*y", 1),
+            f"1/(3.00000000000000001*pi)*({wave()})>2*{grid(4)}",
+        ):
+            self.assertIsNone(self.radial(other), other)
+
+    def test_radial_domain_and_cuts(self):
+        ops = self.ops
+        p = self.radial(f"{wave()}>6*pi*{grid(4)}")
+        zero = ops.point(0)
+        self.assertEqual(p.cover(zero, zero), Ternary.ABSENT)
+        self.assertEqual(p.cover(zero, ops.make(0, 0.25)), Ternary.UNDECIDED)
+        self.assertEqual(_strict(ops.point(2), ops.point(2)), Ternary.ABSENT)
+        self.assertIsNone(p.classify(ops.point(1025), zero))
+        both = p.wave(ops.make(3.14, 3.15), zero)
+        self.assertLessEqual(both.lo, 1)
+        self.assertGreaterEqual(both.hi, 3)
+        wide = p.wave(ops.make(0, 10), zero)
+        self.assertEqual((wide.lo, wide.hi), (0, 4))
+        span = ops.make(-0.01, 0.01)
+        across = p.wave(p.radius(ops.point(-1), span), span)
+        self.assertLess(across.lo, 1.63)
+        self.assertGreater(across.hi, 1.64)
+        self.assertLess(across.hi - across.lo, 0.03)
+
+    def test_radial_owned_row_edge(self):
+        ops = self.ops
+        p = self.radial(f"{wave()}>6*pi*{grid(4)}")
+        x = ops.point(0)
+        y = ops.make(math.nextafter(0.25, 0), 0.25)
+        self.assertEqual(p.cover(x, ops.point(y.lo)), Ternary.ABSENT)
+        self.assertEqual(p.cover(x, ops.point(y.hi)), Ternary.PRESENT)
+        self.assertEqual(p.classify(x, y), Ternary.UNDECIDED)
+        for owned in (ops.point(y.lo), ops.make(y.hi, y.lo), ops.point(0.26)):
+            self.assertEqual(p.classify(x, y, x, owned), Ternary.UNDECIDED)
+        self.assertEqual(p.classify(x, y, x, y), Ternary.PRESENT)
+
+    def test_radial_phase_and_scale(self):
+        plans = (
+            self.radial(f"{wave()}>10*pi*{grid(5)}"),
+            self.radial(f"1/(5*pi)*({wave(reverse=True)})>2*{grid(5)}"),
+        )
+        for i in range(-25, 26):
+            for j in range(-17, 18):
+                x, y = (i + 0.25) / 3, (j - 0.125) / 2
+                r = math.hypot(x, y)
+                phase = math.atan2(y, x) + math.pi * math.floor(r / math.pi)
+                left = (2*r) % math.tau + math.pi * (1 + math.sin(phase))
+                v = 5*y
+                u = 5*x - (math.floor(v/2) - math.floor(v)/2)
+                right = 10*math.pi * ((u%1 - 0.5)**2 + (v%1 - 0.5)**2)
+                self.assertGreater(abs(left - right), 1e-9)
+                expected = Ternary.PRESENT if left > right else Ternary.ABSENT
+                for plan in plans:
+                    self.assertEqual(
+                        plan.cover(self.ops.point(x), self.ops.point(y)), expected
+                    )
 
     def test_all_section_extrema(self):
         for k in (1, 5):

@@ -14,6 +14,7 @@ from ..intervals.core import _bool_is_true
 from ..intervals.kernel import _CInterval
 from ..intervals.logic import Ternary
 from .pattern import _match
+from .staggered import _StaggeredGrid, _grid_distance
 from .wave_regions import _WaveRegion, _quarter_wave
 
 
@@ -25,10 +26,13 @@ def _rate(node: ast.expr) -> int | None:
 
 def _radial_comparison(
     formula: _Formula, waves: _WaveRegion | None, ops: _IntervalOps,
+    grid: _StaggeredGrid | None = None,
 ) -> _RadialComparison | None:
     if len(formula.alternatives) != 1 or len(formula.alternatives[0]) != 1:
         return None
     rel = formula.alternatives[0][0]
+    if grid is not None and rel.operator == ">":
+        return _radial_grid(grid, ops)
     if rel.operator != "<" or not isinstance(rel.left, ast.BinOp):
         return None
     terms: dict[str, ast.expr] = {}
@@ -212,3 +216,93 @@ class _SignedTangent(_RadialComparison):
         s = math.sin(a * (x - y)) * math.sin(b * x)
         left = math.tan(math.hypot(x, y)) * ((s > 0) - (s < 0))
         return max(math.sin(x * math.cos(y)), math.cos(y * math.sin(x))) - left
+
+
+def _radial_grid(grid: _StaggeredGrid, ops: _IntervalOps) -> _RadialGrid | None:
+    """Normalize only a matched positive pi factor on the two sides."""
+    terms: dict[str, ast.expr] = {}
+
+    def matches(node: ast.expr, pattern: str) -> bool:
+        return _match(ast.parse(pattern, mode="eval").body, node, terms)
+
+    left = grid.left
+    if isinstance(grid.scale, ast.Constant):
+        if not matches(left, "1/(A*pi)*L"):
+            return None
+        a, b = _rate(terms["A"]), _rate(grid.scale)
+        left = terms["L"]
+    elif matches(grid.scale, "B*pi"):
+        a, b = 1, _rate(terms["B"])
+    else:
+        return None
+    if not a or not b:
+        return None
+    if not (
+        matches(left, "mod(2*R,2*pi)+pi*sin(atan2(y,x)+S)+pi")
+        and matches(terms["R"], "sqrt(x**2+y**2)")
+        and (
+            matches(terms["S"], "pi*floor(R/pi)")
+            or matches(terms["S"], "floor(R/pi)*pi")
+        )
+    ):
+        return None
+    return _RadialGrid(ops, grid.frequency, a * b)
+
+
+class _RadialGrid(_RadialComparison):
+    def __init__(self, ops: _IntervalOps, frequency: int, scale: int) -> None:
+        super().__init__(ops)
+        self.frequency = frequency
+        self.scale = ops.point(scale)
+        self.pi = ops.pi_multiple(1, 1)
+        self.one = ops.point(1)
+        self.two = ops.point(2)
+
+    def wave(self, r: _CInterval, y: _CInterval) -> _CInterval:
+        # Tupper §3.2.15. The quotient in mod(2r,2pi) is exactly the
+        # integer multiplying pi in the phase. Preserve that dependency
+        # through each section, including both limits at a radial cut.
+        ops = self.ops
+        t = ops.div(r, self.pi)
+        first, last = math.floor(t.lo), math.floor(t.hi)
+        if last - first > 1:
+            return ops.make(0, 4)
+        if r.lo > 0:
+            ratio = ops.div(y, r)
+            projection = ops.make(max(-1, ratio.lo), min(1, ratio.hi))
+        else:
+            projection = ops.make(-1, 1)
+        result = ops.empty()
+        for j in range(first, last + 1):
+            strip = ops.make(max(t.lo, j), min(t.hi, j + 1))
+            frac = ops.sub(strip, ops.point(j))
+            # sin(atan2(y,x)+j*pi) = (-1)^j y/r for r > 0.
+            signed = ops.neg(projection) if j % 2 else projection
+            value = ops.add(ops.mul(self.two, frac), ops.add(self.one, signed))
+            result = ops.hull(result, value)
+        return result
+
+    def cover(self, x: _CInterval, y: _CInterval) -> Ternary:
+        r = self.radius(x, y)
+        if x.lo == x.hi == y.lo == y.hi == 0:
+            return Ternary.ABSENT
+        distance = _grid_distance(self.frequency, x, y, self.ops)
+        if distance is None:
+            return Ternary.UNDECIDED
+        state = _strict(self.ops.mul(self.scale, distance), self.wave(r, y))
+        # The original angle is undefined at the origin. An outer
+        # exclusion still covers all defined points in the box.
+        if state == Ternary.PRESENT and r.lo == 0:
+            return Ternary.UNDECIDED
+        return state
+
+    def score(self, x: float, y: float) -> float:
+        r = math.hypot(x, y)
+        if not r:
+            return -math.inf
+        t = r / math.pi
+        j = math.floor(t)
+        wave = 2 * (t - j) + (-y if j % 2 else y) / r + 1
+        v = self.frequency * y
+        u = self.frequency * x + (math.floor(v) % 2) * .5
+        return wave - self.scale.lo * ((u % 1 - .5)**2 + (v % 1 - .5)**2)

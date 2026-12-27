@@ -460,19 +460,19 @@ class ProgressiveRenderer:
             if preview and self._trig_phase_proof is None
             else None
         )
+        self._staggered_grid = (
+            _staggered_grid(self.formula)
+            if preview and self._trig_phase_proof is None
+            else None
+        )
         self._radial_comparison = (
-            _radial_comparison(self.formula, self._wave_region_plan, self.ops)
+            _radial_comparison(self.formula, self._wave_region_plan, self.ops, self._staggered_grid)
             if preview and self._trig_phase_proof is None
             and undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
             else None
         )
         self._sign_union = (
             _sign_union(self.formula)
-            if preview and self._trig_phase_proof is None
-            else None
-        )
-        self._staggered_grid = (
-            _staggered_grid(self.formula)
             if preview and self._trig_phase_proof is None
             else None
         )
