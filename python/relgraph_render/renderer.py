@@ -53,6 +53,7 @@ from relgraph_render._engine.proofs.separable_inequality import (
     _separable_inequality,
 )
 from relgraph_render._engine.proofs.shared_comparison import _shared_comparison
+from relgraph_render._engine.proofs.radial_levels import _radial_levels
 from relgraph_render._engine.proofs.radial_comparisons import _radial_comparison
 from relgraph_render._engine.proofs.sector_chords import _sector_chords
 from relgraph_render._engine.proofs.remainder_waves import _remainder_waves
@@ -470,6 +471,13 @@ class ProgressiveRenderer:
             _radial_comparison(self.formula, self._wave_region_plan, self.ops, self._staggered_grid)
             if preview and self._trig_phase_proof is None
             and undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
+            else None
+        )
+        self._radial_levels = (
+            _radial_levels(self.formula, self.ops)
+            if preview and undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
+            and self.max_subdivision_depth is None
+            and self._trig_phase_proof is None and self._radial_comparison is None
             else None
         )
         self._shared_comparison = (
@@ -1378,7 +1386,17 @@ class ProgressiveRenderer:
                 self._render_phase == "preview_ready"
                 and not self._pixel_counts[Ternary.PRESENT]
             )
-            if blank and len(self._preview_deferred) >= 64:
+            if (
+                self._radial_levels is not None
+                and not self._record_classification_boxes
+                and (tiles := self._radial_levels.batches(
+                    self.bounds, self.width, self.height, self._data
+                )) is not None
+            ):
+                self._foreground_search = tiles
+                self._foreground_limit = 32768
+                self._foreground_sample = 64
+            elif blank and len(self._preview_deferred) >= 64:
                 if self._preview_union_points and _point_relations_resources(
                     self.formula.constraints, max_nodes=384
                 ):
@@ -1477,7 +1495,9 @@ class ProgressiveRenderer:
                             negative_base, x, y, x, y, self.ops, False
                         )
                     elif (
-                        (direct := self._radial_comparison or self._shared_comparison) is not None
+                        (direct := (
+                            self._radial_comparison or self._shared_comparison or self._radial_levels
+                        )) is not None
                         and (uniform := direct.classify(x, y)) is not None
                     ):
                         # Tupper §4.4.1. No point proposal on a preview tile.
@@ -3195,6 +3215,7 @@ class ProgressiveRenderer:
                     or self._sector_chords is not None
                     or self._radial_comparison is not None
                     or self._remainder_waves is not None
+                    or self._radial_levels is not None
                     or self._shared_comparison is not None
                     or self._projected_sum is not None
                     or (self._cosine_sections is not None and bool(self._cosine_sections.tables))
@@ -4705,7 +4726,7 @@ class ProgressiveRenderer:
                     return state
             plan = (
                 self._projected_sum or self._remainder_waves
-                or self._radial_comparison or self._shared_comparison
+                or self._radial_comparison or self._shared_comparison or self._radial_levels
             )
             if plan is not None and profile_source in (
                 "region", "region_pixel", "cheap_pixel", "cheap_region_pixel",
@@ -4734,6 +4755,7 @@ class ProgressiveRenderer:
                     self._record_classification(state)
                     family = (
                         "projected_sum" if self._projected_sum is not None
+                        else "radial_levels" if self._radial_levels is not None
                         else "shared_comparison" if self._shared_comparison is not None
                         else "radial" if self._radial_comparison is not None else "remainder_waves"
                     )

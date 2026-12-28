@@ -35,6 +35,7 @@ class PythonProgressiveSessionBackend:
         library_path: str | os.PathLike[str] | None = None,
     ) -> None:
         self._library_path = library_path
+        self._level_ranges = None
 
     def create_interactive(
         self, request: ProgressiveSessionRequest, *, control: Callable[[], None]
@@ -96,6 +97,15 @@ class PythonProgressiveSessionBackend:
             is ProgressiveSessionScheduling.PREVIEW_THEN_REFINE,
             cooperative_control=control,
         )
+        levels = renderer._radial_levels
+        if levels is not None:
+            # One bounded geometry cache per backend. The evaluator owns
+            # only exact distances and signed bands, never layer decisions.
+            previous = self._level_ranges
+            if previous is not None and previous[0] == levels.terms:
+                levels.sign = previous[1]
+            else:
+                self._level_ranges = (levels.terms, levels.sign)
         source_bytes = canonical_source.encode("utf-8")
         provenance = ProgressiveSessionProvenance(
             backend=self.backend_id,
