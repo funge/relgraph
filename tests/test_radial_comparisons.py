@@ -8,7 +8,7 @@ from fractions import Fraction
 from relgraph_render._engine.evaluation.context import _IntervalOps
 from relgraph_render._engine.formulas.model import parse_formula
 from relgraph_render._engine.intervals.logic import Ternary
-from relgraph_render._engine.proofs.radial_comparisons import _radial_comparison
+from relgraph_render._engine.proofs.radial_comparisons import _radial_comparison, _strict
 from relgraph_render._engine.proofs.wave_regions import _wave_region_plan
 
 
@@ -21,6 +21,16 @@ def _periodic():
 
 def _divisor(right="2*gcd(x-y+3,3)-2"):
     return f"2/pi*atan(y/abs(x)*sin(3/5*sqrt(x**2+y**2))**(1/9))<{right}"
+
+
+def _cosines():
+    left = "2/pi*atan(y/abs(x)*sin(3/5*sqrt(x**2+y**2))**(1/9))"
+    a, b, c = "cos(7*x)", "cos(2*(x-sqrt(4)*y))", "cos(2*(x+sqrt(4)*y))"
+    return (
+        f"{left}<2*max({a},{b},{c})-1",
+        f"{left}<max(min({a},{b}),min({a},{c}),min({b},{c}))",
+        f"{left}<1/2*({a}+{c}+{b})-1/2",
+    )
 
 
 def _signed():
@@ -45,7 +55,7 @@ class RadialComparisonTests(unittest.TestCase):
         return _radial_comparison(formula, _wave_region_plan(formula), self.ops)
 
     def test_require_strict_single_comparison_and_exact_radius(self):
-        for source in (_periodic(), _signed(), _divisor()):
+        for source in (_periodic(), _signed(), _divisor(), *_cosines()):
             for other in (
                 source + ";x>0", source + " or y=0", source.replace("<", "<="),
                 source.replace("x**2", "x**3"), source.replace("y**2", "y**2.0000000000000001"),
@@ -138,6 +148,56 @@ class RadialComparisonTests(unittest.TestCase):
         self.assertEqual(plan.classify(x, y, x, y), Ternary.PRESENT)
         self.assertEqual(plan.classify(x, y, self.ops.point(1.01), y), Ternary.UNDECIDED)
 
+    def test_cosine_structure_and_repeated_terms(self):
+        peak, median, total = _cosines()
+        for source, old, new in (
+            (peak, "1/9", "1/8"), (peak, "abs(x)", "x"),
+            (peak, "2*max", "3*max"), (peak, "cos(7*x)", "sin(7*x)"),
+            (peak, "2*(x-", "3*(x-"), (median, "min(", "max("),
+            (median, "7*x", "8*x"), (median, "4)", "4.00000000000000001)"),
+            (median, "x+sqrt", "x-sqrt"), (total, "1/2*", "1/3*"),
+            (total, "x+sqrt", "x-sqrt"), (total, "sqrt(4)", "sqrt(5)"),
+        ):
+            self.assertIn(old, source)
+            self.assertIsNone(self.compile(source.replace(old, new, 1)))
+
+    def test_cosine_bounds_at_extrema_and_ties(self):
+        ops = self.ops
+        zero = ops.point(0)
+        for source in _cosines():
+            plan = self.compile(source)
+            self.assertIsNotNone(plan)
+            peak = plan.right(zero, zero)
+            self.assertEqual((peak.lo, peak.hi), (1, 1))
+            self.assertEqual(_strict(peak, peak), Ternary.ABSENT)
+            # All arguments go through zero inside the rectangle.
+            self.assertGreaterEqual(plan.right(ops.make(-1, 2), ops.make(-1, 1)).hi, 1)
+            self.assertEqual(plan.cover(zero, ops.make(-1, 1)), Ternary.ABSENT)
+            tiny = ops.make(0, math.nextafter(0, 1))
+            self.assertEqual(plan.classify(tiny, zero), Ternary.UNDECIDED)
+            self.assertEqual(plan.classify(tiny, zero, zero, zero), Ternary.UNDECIDED)
+            self.assertEqual(plan.classify(tiny, zero, tiny, zero), Ternary.PRESENT)
+            for bad in (ops.make(tiny.hi, 0), ops.point(0.1)):
+                self.assertEqual(plan.classify(tiny, zero, bad, zero), Ternary.UNDECIDED)
+
+    def test_cosines_against_original_pairwise_minima(self):
+        plans = [self.compile(source) for source in _cosines()]
+        for i in range(-16, 17):
+            for j in range(-13, 14):
+                x, y = (i + 0.25) / 2, j / 2
+                sine = math.sin(3/5 * math.hypot(x, y))
+                root = math.copysign(abs(sine)**(1/9), sine)
+                left = 2/math.pi * math.atan(y/abs(x) * root)
+                a, b, c = (math.cos(u) for u in (7*x, 2*(x-2*y), 2*(x+2*y)))
+                for plan, right in zip(plans, (
+                    2*max(a, b, c)-1,
+                    max(min(a, b), min(a, c), min(b, c)),
+                    (a+c+b)/2 - 0.5,
+                )):
+                    self.assertGreater(abs(left - right), 1e-9)
+                    expected = Ternary.PRESENT if left < right else Ternary.ABSENT
+                    self.assertEqual(plan.cover(self.ops.point(x), self.ops.point(y)), expected)
+
     def test_perimeter_includes_exact_remainders_and_cuts(self):
         for i in range(-16, 17):
             for j in range(-12, 13):
@@ -186,7 +246,7 @@ class RadialComparisonTests(unittest.TestCase):
 
         self.ops._cooperative_control = interrupt
         zero = self.ops.point(0)
-        for plan in (self.periodic, self.signed, self.compile(_divisor())):
+        for plan in (self.periodic, self.signed, self.compile(_divisor()), self.compile(_cosines()[1])):
             with self.assertRaises(InterruptedError):
                 plan.classify(zero, zero)
         self.ops._cooperative_control = None

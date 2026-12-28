@@ -70,7 +70,7 @@ def _radial_comparison(
         return f"(ceil(min(1,max(0,{value})))-ceil(min(1,max(0,-{value}))))"
 
     if not matches(rel.right, "max(sin(x*cos(y)),cos(y*sin(x)))"):
-        return None
+        return _radial_cosines(rel.left, rel.right, ops)
     if not matches(rel.left, f"tan(sqrt(x**2+y**2))*{sign('sin(A*(x-y))')}*{sign('sin(B*x)')}"):
         return None
     a, b = _rate(terms["A"]), _rate(terms["B"])
@@ -130,16 +130,122 @@ class _RadialComparison:
         return Ternary.UNDECIDED
 
 
-class _AffineDivisor(_RadialComparison):
+def _radial_cosines(
+    left: ast.expr, right: ast.expr, ops: _IntervalOps,
+) -> _RadialCosines | None:
+    terms: dict[str, ast.expr] = {}
+    angle = "2/pi*atan(y/abs(x)*sin(A/B*sqrt(x**2+y**2))**(1/9))"
+    if not _match(ast.parse(angle, mode="eval").body, left, terms):
+        return None
+    for kind, pattern in (
+        ("peak", "2*max(X,Y,Z)-1"),
+        ("median", "max(min(X,Y),min(X,Z),min(Y,Z))"),
+        ("sum", "1/2*(X+Y+Z)-1/2"),
+    ):
+        slots = terms.copy()
+        if not _match(ast.parse(pattern, mode="eval").body, right, slots):
+            continue
+        if not _match(ast.parse("cos(P*x)", mode="eval").body, slots["X"], slots):
+            return None
+        for s, t in (("-", "+"), ("+", "-")):
+            pair = slots.copy()
+            if all(
+                _match(ast.parse(f"cos(Q*(x{op}sqrt(D)*y))", mode="eval").body, slots[key], pair)
+                for key, op in (("Y", s), ("Z", t))
+            ):
+                a, b, p, q, d = (_rate(pair[key]) for key in "ABPQD")
+                if a and b and p and q and d:
+                    return _RadialCosines(ops, a, b, p, q, d, kind)
+        return None
+    return None
+
+
+class _RadialAngle(_RadialComparison):
+    def __init__(self, ops: _IntervalOps, a: int, b: int) -> None:
+        super().__init__(ops)
+        self.rate = ops.div(ops.point(a), ops.point(b))
+        self.scale = ops.div(ops.point(2), ops.pi_multiple(1, 1))
+
+    def left(self, x: _CInterval, y: _CInterval) -> _CInterval:
+        ops = self.ops
+        sine = ops.sin(ops.mul(self.rate, self.radius(x, y)))
+        numerator = ops.mul(y, ops.cbrt(ops.cbrt(sine)))
+        denominator = ops.abs(x)
+        if denominator.lo > 0:
+            return ops.mul(self.scale, ops.atan(ops.div(numerator, denominator)))
+        # For each sign, the largest |x| bounds the end nearer zero.
+        # The opposite end is bounded by the scaled atan limit.
+        z = ops.div(numerator, ops.point(denominator.hi))
+        v = ops.mul(self.scale, ops.atan(z))
+        return ops.make(
+            -1 if numerator.lo < 0 else v.lo, 1 if numerator.hi > 0 else v.hi
+        )
+
+
+class _RadialCosines(_RadialAngle):
+    def __init__(
+        self, ops: _IntervalOps, a: int, b: int, p: int, q: int, d: int, kind: str,
+    ) -> None:
+        super().__init__(ops, a, b)
+        self.p = ops.point(p)
+        self.q = ops.point(q)
+        self.root = ops.sqrt(ops.point(d))
+        self.one = ops.point(1)
+        self.half = ops.point(0.5)
+        self.kind = kind
+        self.nominal = a / b, p, q, math.sqrt(d)
+
+    def right(self, x: _CInterval, y: _CInterval) -> _CInterval:
+        ops = self.ops
+        v = ops.mul(self.root, y)
+        a = ops.cos(ops.mul(self.p, x))
+        b = ops.cos(ops.mul(self.q, ops.sub(x, v)))
+        c = ops.cos(ops.mul(self.q, ops.add(x, v)))
+        if self.kind == "peak":
+            peak = ops.max(a, ops.max(b, c))
+            return ops.sub(ops.add(peak, peak), self.one)
+        if self.kind == "median":
+            # max of all pairwise minima is the median, ties included.
+            # It is nondecreasing in every coordinate (Tupper §2.11.2).
+            return ops.make(
+                sorted((a.lo, b.lo, c.lo))[1], sorted((a.hi, b.hi, c.hi))[1]
+            )
+        total = ops.add(a, ops.add(b, c))
+        return ops.sub(ops.mul(self.half, total), self.half)
+
+    def cover(self, x: _CInterval, y: _CInterval) -> Ternary:
+        if x.lo == x.hi == 0:
+            return Ternary.ABSENT
+        state = _strict(self.left(x, y), self.right(x, y))
+        if state == Ternary.PRESENT and x.lo <= 0 <= x.hi:
+            return Ternary.UNDECIDED
+        return state
+
+    def score(self, x: float, y: float) -> float:
+        if not x:
+            return -math.inf
+        rate, p, q, root = self.nominal
+        a = math.cos(p * x)
+        b = math.cos(q * (x - root * y))
+        c = math.cos(q * (x + root * y))
+        if self.kind == "peak":
+            right = 2 * max(a, b, c) - 1
+        elif self.kind == "median":
+            right = sorted((a, b, c))[1]
+        else:
+            right = (a + b + c - 1) / 2
+        z = math.cbrt(math.cbrt(math.sin(rate * math.hypot(x, y))))
+        return right - 2 / math.pi * math.atan2(y * z, abs(x))
+
+
+class _AffineDivisor(_RadialAngle):
     """Strict radial threshold against a fixed-unit real gcd."""
 
     def __init__(
         self, ops: _IntervalOps, a: int, b: int, c: int, k: int, u: int, d: int,
         limit: int,
     ) -> None:
-        super().__init__(ops)
-        self.rate = ops.div(ops.point(a), ops.point(b))
-        self.scale = ops.div(ops.point(2), ops.pi_multiple(1, 1))
+        super().__init__(ops, a, b)
         self.shift = k
         self.unit = u
         # The scaled atan is in (-1,1) wherever defined. For a divisor
@@ -177,21 +283,6 @@ class _AffineDivisor(_RadialComparison):
             # meet the rectangle exclusively on the excluded axis.
             return threshold
         return None
-
-    def left(self, x: _CInterval, y: _CInterval) -> _CInterval:
-        ops = self.ops
-        sine = ops.sin(ops.mul(self.rate, self.radius(x, y)))
-        numerator = ops.mul(y, ops.cbrt(ops.cbrt(sine)))
-        denominator = ops.abs(x)
-        if denominator.lo > 0:
-            return ops.mul(self.scale, ops.atan(ops.div(numerator, denominator)))
-        # For each sign, the largest |x| bounds the end nearer zero.
-        # The opposite end is bounded by the scaled atan limit.
-        z = ops.div(numerator, ops.point(denominator.hi))
-        v = ops.mul(self.scale, ops.atan(z))
-        return ops.make(
-            -1 if numerator.lo < 0 else v.lo, 1 if numerator.hi > 0 else v.hi
-        )
 
     def classify(
         self, x: _CInterval, y: _CInterval,
