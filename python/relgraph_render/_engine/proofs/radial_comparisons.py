@@ -35,6 +35,10 @@ def _radial_comparison(
         return _radial_grid(grid, ops)
     if rel.operator != "<" or not isinstance(rel.left, ast.BinOp):
         return None
+    if formula.shared_floor_sites:
+        cells = _floor_cells(rel.left, rel.right, ops)
+        if cells is not None:
+            return cells
     terms: dict[str, ast.expr] = {}
 
     def matches(node: ast.expr, pattern: str) -> bool:
@@ -184,6 +188,115 @@ class _RadialAngle(_RadialComparison):
         return ops.make(
             -1 if numerator.lo < 0 else v.lo, 1 if numerator.hi > 0 else v.hi
         )
+
+
+def _floor_cells(left: ast.expr, right: ast.expr, ops: _IntervalOps) -> _FloorCells | None:
+    angle = (
+        "2/pi*atan(floor(y)/abs(floor(x)+1/2)"
+        "*sin(A/B*sqrt(floor(x)**2+floor(y)**2))**(1/9))"
+    )
+    rates = {}
+    if not _match(ast.parse(angle, mode="eval").body, left, rates):
+        return None
+    a, b = _rate(rates["A"]), _rate(rates["B"])
+    if not a or not b:
+        return None
+    x = "floor(N*mod(x,1))"
+    y = "floor(N*mod(y,1))"
+    for pattern in (
+        f"C/D*mod(P*{x}+Q*{y},M)-1",
+        f"C/D*{x}+P/Q*{y}-1",
+    ):
+        slots = {}
+        if not _match(ast.parse(pattern, mode="eval").body, right, slots):
+            continue
+        values = {key: _rate(node) for key, node in slots.items()}
+        n, c, d, p, q = (values[k] for k in "NCDPQ")
+        if not (n and c and d and p and q) or n > 16 or ("M" in slots and not values["M"]):
+            return None
+        return _FloorCells(ops, a, b, n, c, d, p, q, values.get("M"))
+    return None
+
+
+def _floor_index(value: float, n: int) -> int:
+    # Multiplication in binary64 can round onto the next section.
+    num, den = value.as_integer_ratio()
+    return (n * num) // den
+
+
+class _FloorCells(_RadialAngle):
+    """A constant radial angle per unit square and a repeating step threshold."""
+
+    def __init__(self, ops, a, b, n, c, d, p, q, modulus):
+        super().__init__(ops, a, b)
+        self.n = n
+
+        @lru_cache(maxsize=4096)
+        def angle(i, j):
+            numerator = self.numerator(ops.point(i), ops.point(j))
+            # The shifted integer is exact and never zero.
+            ratio = ops.div(numerator, ops.point(abs(i + 0.5)))
+            return ops.mul(self.scale, ops.atan(ratio))
+
+        @lru_cache(maxsize=256)
+        def threshold(u, v):
+            # Combine before directed division so a zero remains exact.
+            # Rates <= 128 and residues < 16 keep every integer below 2**53.
+            if modulus is not None:
+                top, bottom = c * ((p * u + q * v) % modulus), d
+            else:
+                top, bottom = c * q * u + p * d * v, d * q
+            return ops.div(ops.point(top - bottom), ops.point(bottom))
+
+        @lru_cache(maxsize=16384)
+        def cell(x, y):
+            # divmod(floor(n*x), n) gives floor(x), floor(n*mod(x,1))
+            # on the entire half-open section, including negative x.
+            i, u = divmod(x, n)
+            j, v = divmod(y, n)
+            return _strict(angle(i, j), threshold(u, v))
+
+        self.cell = cell
+
+    def classify(
+        self, x: _CInterval, y: _CInterval,
+        wx: _CInterval | None = None, wy: _CInterval | None = None,
+    ) -> Ternary | None:
+        if not (-1024 <= x.lo <= x.hi <= 1024 and -1024 <= y.lo <= y.hi <= 1024):
+            return None
+        self.ops.cooperate()
+        n = self.n
+        xl, xh = _floor_index(x.lo, n), _floor_index(x.hi, n)
+        yl, yh = _floor_index(y.lo, n), _floor_index(y.hi, n)
+        pixel = wx is not None or wy is not None
+        if (xh - xl + 1) * (yh - yl + 1) > 64:
+            return None if pixel else Ternary.UNDECIDED
+        owned = (
+            wx is not None and wy is not None
+            and x.lo <= wx.lo <= wx.hi <= x.hi and y.lo <= wy.lo <= wy.hi <= y.hi
+        )
+        if owned:
+            a, b = _floor_index(wx.lo, n), _floor_index(wx.hi, n)
+            c, d = _floor_index(wy.lo, n), _floor_index(wy.hi, n)
+
+        # Tupper §§3.2.8–9, 4.2.4–5. Both outer endpoints are included.
+        # A mixed cover can prove a pixel hit, never a whole region hit.
+        uniform = None
+        for j in range(yl, yh + 1):
+            self.ops.cooperate()
+            for i in range(xl, xh + 1):
+                state = self.cell(i, j)
+                if state == Ternary.PRESENT and owned and a <= i <= b and c <= j <= d:
+                    return state
+                if uniform is None:
+                    uniform = state
+                elif state != uniform:
+                    if not owned:
+                        return Ternary.UNDECIDED
+                    uniform = Ternary.UNDECIDED
+        if pixel and uniform == Ternary.PRESENT:
+            return Ternary.UNDECIDED
+        return uniform
 
 
 class _RadialThreshold(_RadialAngle):

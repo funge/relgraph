@@ -33,6 +33,14 @@ def _cosines():
     )
 
 
+def _steps(modular=False):
+    left = ("2/pi*atan(floor(y)/abs(floor(x)+1/2)"
+            "*sin(3/5*sqrt(floor(x)**2+floor(y)**2))**(1/9))")
+    u, v = "floor(4*mod(x,1))", "floor(4*mod(y,1))"
+    right = f"2/9*mod(5*{u}+2*{v},10)-1" if modular else f"1/2*{u}+1/2*{v}-1"
+    return f"{left}<{right}"
+
+
 def _signed():
     def sign(s):
         return f"(ceil(min(1,max(0,{s})))-ceil(min(1,max(0,-{s}))))"
@@ -332,6 +340,88 @@ class RadialComparisonTests(unittest.TestCase):
                 self.assertEqual((value.lo, value.hi), (expected, expected))
                 box = plan.right(self.ops.make(a.lo-1/16, a.hi+1/8), b)
                 self.assertTrue(box.lo <= expected <= box.hi)
+
+    def test_floor_cells_require_total_exact_steps(self):
+        source = _steps(True)
+        self.assertIsNotNone(self.compile(source))
+        for other in (
+            source.replace("floor(x)", "x", 1), source.replace("floor(y)", "ceil(y)", 1),
+            source.replace("1/2", "1/1"), source.replace("1/9", "1/8"),
+            source.replace("**2", "**3", 1), source.replace("mod(", "fmod(", 1),
+            source.replace("4*mod", "5*mod", 1), source.replace("4*mod", "17*mod"),
+            source.replace("4*mod", "4.00000000000000001*mod"),
+            source.replace("5*floor", "x*floor"), source.replace("y,1", "x,1"),
+            source.replace(",10)", ",0)"), source.replace("2/9", "2/x"),
+            source.replace("<", "<="), source + ";x>0", source + " or y=0",
+            _steps().replace("mod(x,1)", "mod(x,2)"),
+        ):
+            self.assertNotEqual(source, other)
+            self.assertIsNone(self.compile(other), other)
+
+    def test_floor_cells_closed_edges_and_strict_contacts(self):
+        plan = self.compile(_steps())
+        zero = self.ops.point(0)
+        for start in (-2, -1, 0, 1):
+            cut = start + 0.75
+            below = math.nextafter(cut, -math.inf)
+            tied = self.ops.make(start + 0.5, below)
+            mixed = self.ops.make(below, cut)
+            # floor(y)=0. The threshold jumps from exactly 0 to 1/2.
+            self.assertEqual(plan.classify(tied, zero), Ternary.ABSENT)
+            self.assertEqual(plan.classify(mixed, zero), Ternary.UNDECIDED)
+            self.assertEqual(plan.classify(mixed, zero, mixed, zero), Ternary.PRESENT)
+            for bad in (
+                self.ops.point(below), self.ops.make(cut, below),
+                self.ops.point(math.nextafter(cut, math.inf)),
+            ):
+                self.assertEqual(plan.classify(mixed, zero, bad, zero), Ternary.UNDECIDED)
+            self.assertEqual(plan.classify(self.ops.point(start+1), zero), Ternary.ABSENT)
+        self.assertEqual(plan.classify(zero, zero), Ternary.ABSENT)
+        self.assertIsNone(plan.classify(self.ops.point(2048), zero))
+
+    def test_floor_cells_exact_nonbinary_cut(self):
+        plan = self.compile(_steps().replace("4*mod", "3*mod").replace("1/2*floor", "2/1*floor"))
+        third = 1/3
+        self.assertLess(Fraction(third), Fraction(1, 3))
+        self.assertEqual(third * 3, 1)
+        zero = self.ops.point(0)
+        self.assertEqual(plan.classify(self.ops.point(third), zero), Ternary.ABSENT)
+        above = self.ops.point(math.nextafter(third, math.inf))
+        self.assertEqual(plan.classify(above, zero), Ternary.PRESENT)
+
+    def test_floor_cells_match_original_signed_angle(self):
+        plans = (self.compile(_steps()), self.compile(_steps(True)))
+        for i in range(-8, 9):
+            for j in range(-7, 8):
+                sine = math.sin(3/5 * math.hypot(i, j))
+                z = math.copysign(abs(sine)**(1/9), sine)
+                lhs = 2/math.pi * math.atan(j/abs(i+0.5) * z)
+                for u in range(4):
+                    for v in range(4):
+                        x = self.ops.make(i + u/4, i + u/4 + 1/8)
+                        y = self.ops.make(j + v/4, j + v/4 + 1/8)
+                        for plan, rhs in zip(plans, ((u+v)/2-1, 2*((5*u+2*v)%10)/9-1)):
+                            if lhs == rhs:
+                                self.assertEqual(j, 0)
+                            else:
+                                self.assertGreater(abs(lhs-rhs), 1e-9)
+                            expected = Ternary.PRESENT if lhs < rhs else Ternary.ABSENT
+                            self.assertEqual(plan.classify(x, y), expected)
+
+    def test_floor_cells_cooperate_and_bound_work(self):
+        plan = self.compile(_steps())
+        wide = self.ops.make(-20, 20)
+        self.assertEqual(plan.classify(wide, wide), Ternary.UNDECIDED)
+        self.assertIsNone(plan.classify(wide, wide, wide, wide))
+        self.assertEqual(plan.cell.cache_info().currsize, 0)
+        zero = self.ops.point(0)
+        def interrupt():
+            raise InterruptedError
+        self.ops._cooperative_control = interrupt
+        with self.assertRaises(InterruptedError):
+            plan.classify(zero, zero)
+        self.ops._cooperative_control = None
+        self.assertEqual(plan.classify(zero, zero), Ternary.ABSENT)
 
     def test_interrupted_call_keeps_plan_reusable(self):
         def interrupt():
