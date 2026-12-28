@@ -240,6 +240,99 @@ class RadialComparisonTests(unittest.TestCase):
             self.assertEqual(self.signed.classify(zero, pole, zero, invalid), Ternary.UNDECIDED)
         self.assertIsNone(self.periodic.classify(self.ops.point(1025), zero))
 
+    def test_wave_sums_require_exact_phases_and_bounded_terms(self):
+        t = "max(min(mod(3*x,4),2-mod(3*x,4)),mod(3*x,4)-4)"
+        source = _divisor(f"1/2*({t}+sin(2*y))")
+        self.assertIsNotNone(self.compile(source))
+        for bad in (
+            source.replace("3*x", "3*y", 1), source.replace(",4)", ",5)", 1),
+            source.replace(",4)", ",4.00000000000000001)"),
+            source.replace("3*x", "3/x"), source.replace("sin(", "tan("),
+            source.replace("1/2", "1/0"), source.replace("2*y", "129*y"),
+            source.replace("1/9", "1/7"), source.replace("x**2", "x**3"),
+            source.replace("abs(x)", "x"), source.replace("<", "<="),
+            source + ";x>0", source + " or x=1", source + "-1/2",
+            _divisor("1/3*(" + "+".join(["cos(3*x)"] * 5) + ")"),
+        ):
+            self.assertIsNone(self.compile(bad), bad)
+
+    def test_folded_projections_cover_wraps_cuts_and_plateaus(self):
+        t = "max(min(mod(3*x,4),2-mod(3*x,4)),mod(3*x,4)-4)"
+        u = "max(min(mod(2*y,8),1,4-mod(2*y,8)),-1,mod(2*y,8)-8)"
+        plan = self.compile(_divisor(f"1/2*({t}+{u})"))
+        self.assertIsNotNone(plan)
+        for i in range(-32, 33):
+            for j in range(-24, 25):
+                x, y = Fraction(i, 4), Fraction(j, 4)
+                m, n = 3*x % 4, 2*y % 8
+                value = (max(min(m, 2-m), m-4) + max(min(n, 1, 4-n), -1, n-8)) / 2
+                box = plan.right(
+                    self.ops.make(float(x)-1/8, float(x)+1/16),
+                    self.ops.make(float(y)-1/16, float(y)+1/8),
+                )
+                self.assertLessEqual(box.lo, value)
+                self.assertGreaterEqual(box.hi, value)
+                at = plan.right(self.ops.point(float(x)), self.ops.point(float(y)))
+                self.assertEqual((at.lo, at.hi), (value, value))
+
+    def test_wave_sum_strict_contact_and_pixel_ownership(self):
+        wave = "(abs(mod(4*x,4)-2)-1)+(abs(mod(3*y,4)-2)-1)"
+        plan = self.compile(_divisor(f"1/2*({wave})-1/2"))
+        zero, tie = self.ops.point(0), self.ops.point(0.25)
+        self.assertEqual(plan.classify(tie, zero, tie, zero), Ternary.ABSENT)
+        self.assertEqual(plan.classify(zero, self.ops.make(-2, 2)), Ternary.ABSENT)
+        tiny = self.ops.make(0, math.nextafter(0, 1))
+        for invalid in (zero, tie, self.ops.make(tiny.hi, 0)):
+            self.assertEqual(plan.classify(tiny, zero, invalid, zero), Ternary.UNDECIDED)
+        self.assertEqual(plan.classify(tiny, zero, tiny, zero), Ternary.PRESENT)
+        self.assertIsNone(plan.classify(self.ops.point(-1025), zero))
+
+    def test_projected_sums_with_signed_root_and_both_diagonals(self):
+        rhs = "1/5*(cos(3*x)+sin(2*sqrt(4)*(x-y))+sin(3*y)+cos(5*(x+sqrt(9)*y)))"
+        plan = self.compile(_divisor(rhs))
+        for i in range(-12, 13):
+            for j in range(-10, 11):
+                x, y = i + 0.375, j / 2
+                s = math.sin(3/5 * math.hypot(x, y))
+                lhs = 2/math.pi * math.atan(y/abs(x) * math.copysign(abs(s)**(1/9), s))
+                real = (math.cos(3*x) + math.sin(4*(x-y))
+                        + math.sin(3*y) + math.cos(5*(x+3*y))) / 5
+                self.assertGreater(abs(lhs - real), 1e-9)
+                state = Ternary.PRESENT if lhs < real else Ternary.ABSENT
+                self.assertEqual(plan.cover(self.ops.point(x), self.ops.point(y)), state)
+
+    def test_coupled_distances_against_exact_original_sum(self):
+        phases = ("4*x", "2*(x+sqrt(4)*y)", "2*(x-sqrt(4)*y)")
+        total = "+".join(f"(abs(mod({p},4)-2)-1)" for p in phases)
+        source = _divisor(f"1/2*({total})-1/2")
+        plan = self.compile(source)
+        self.assertTrue(plan.coupled)
+        strip = self.ops.make(-0.5, 0.5)
+        self.assertEqual(plan.cover(strip, self.ops.point(1)), Ternary.ABSENT)
+        # Small and negative numerators admit genuine hits near the axis.
+        for y in (0, -1):
+            line = self.ops.point(y)
+            self.assertEqual(plan.classify(strip, line, self.ops.point(0.0625), line),
+                             Ternary.PRESENT)
+        wide = self.ops.make(0, 1)
+        one = self.ops.point(1)
+        self.assertEqual(plan.classify(wide, self.ops.point(0.5), one, self.ops.point(0.5)), Ternary.PRESENT)
+        for other in (
+            source.replace("4*x", "3*x"), source.replace("1/2*", "1/3*"),
+            source.replace("x-sqrt", "x+sqrt"), source.replace("sqrt(4)", "sqrt(9)", 1),
+        ):
+            self.assertFalse(self.compile(other).coupled)
+        for i in range(-36, 37):
+            for j in range(-20, 21):
+                x, y = Fraction(i, 16), Fraction(j, 16)
+                args = (4*x, 2*(x+2*y), 2*(x-2*y))
+                expected = (sum(abs(t % 4 - 2) - 1 for t in args) - 1) / 2
+                a, b = self.ops.point(float(x)), self.ops.point(float(y))
+                value = plan.right(a, b)
+                self.assertEqual((value.lo, value.hi), (expected, expected))
+                box = plan.right(self.ops.make(a.lo-1/16, a.hi+1/8), b)
+                self.assertTrue(box.lo <= expected <= box.hi)
+
     def test_interrupted_call_keeps_plan_reusable(self):
         def interrupt():
             raise InterruptedError

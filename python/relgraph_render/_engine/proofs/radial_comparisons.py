@@ -70,7 +70,7 @@ def _radial_comparison(
         return f"(ceil(min(1,max(0,{value})))-ceil(min(1,max(0,-{value}))))"
 
     if not matches(rel.right, "max(sin(x*cos(y)),cos(y*sin(x)))"):
-        return _radial_cosines(rel.left, rel.right, ops)
+        return _radial_cosines(rel.left, rel.right, ops) or _radial_wave_sum(rel.left, rel.right, ops)
     if not matches(rel.left, f"tan(sqrt(x**2+y**2))*{sign('sin(A*(x-y))')}*{sign('sin(B*x)')}"):
         return None
     a, b = _rate(terms["A"]), _rate(terms["B"])
@@ -166,10 +166,14 @@ class _RadialAngle(_RadialComparison):
         self.rate = ops.div(ops.point(a), ops.point(b))
         self.scale = ops.div(ops.point(2), ops.pi_multiple(1, 1))
 
-    def left(self, x: _CInterval, y: _CInterval) -> _CInterval:
+    def numerator(self, x: _CInterval, y: _CInterval) -> _CInterval:
         ops = self.ops
         sine = ops.sin(ops.mul(self.rate, self.radius(x, y)))
-        numerator = ops.mul(y, ops.cbrt(ops.cbrt(sine)))
+        return ops.mul(y, ops.cbrt(ops.cbrt(sine)))
+
+    def left(self, x: _CInterval, y: _CInterval) -> _CInterval:
+        ops = self.ops
+        numerator = self.numerator(x, y)
         denominator = ops.abs(x)
         if denominator.lo > 0:
             return ops.mul(self.scale, ops.atan(ops.div(numerator, denominator)))
@@ -182,7 +186,200 @@ class _RadialAngle(_RadialComparison):
         )
 
 
-class _RadialCosines(_RadialAngle):
+class _RadialThreshold(_RadialAngle):
+    def right(self, x: _CInterval, y: _CInterval) -> _CInterval:
+        raise NotImplementedError
+
+    def cover(self, x: _CInterval, y: _CInterval) -> Ternary:
+        if x.lo == x.hi == 0:
+            return Ternary.ABSENT
+        state = _strict(self.left(x, y), self.right(x, y))
+        if state == Ternary.PRESENT and x.lo <= 0 <= x.hi:
+            return Ternary.UNDECIDED
+        return state
+
+
+def _radial_wave_sum(
+    left: ast.expr, right: ast.expr, ops: _IntervalOps,
+) -> _RadialWaveSum | None:
+    slots = {}
+    angle = "2/pi*atan(y/abs(x)*sin(A/B*sqrt(x**2+y**2))**(1/9))"
+    if not _match(ast.parse(angle, mode="eval").body, left, slots):
+        return None
+    a, b = _rate(slots["A"]), _rate(slots["B"])
+    if not a or not b:
+        return None
+    offset = _match(ast.parse("1/N*S-1/2", mode="eval").body, right, slots)
+    if not offset and not _match(ast.parse("1/N*S", mode="eval").body, right, slots):
+        return None
+    n = _rate(slots["N"])
+    if not n:
+        return None
+    terms = []
+    pending = [slots["S"]]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            pending.extend((node.right, node.left))
+            if len(terms) + len(pending) > 4:
+                return None
+            continue
+        term = _wave_projection(node)
+        if term is None or (offset and term[0] != "distance"):
+            return None
+        terms.append(term)
+    if len(terms) < 2:
+        return None
+    return _RadialWaveSum(ops, a, b, n, offset, terms)
+
+
+def _wave_projection(node: ast.expr) -> tuple[str, int, int, int, int] | None:
+    """Return kind, signed x and y multipliers, and their radicands."""
+    for kind, pattern in (
+        ("sin", "sin(T)"),
+        ("cos", "cos(T)"),
+        ("distance", "abs(mod(T,4)-2)-1"),
+        ("tent", "max(min(mod(T,4),2-mod(T,4)),mod(T,4)-4)"),
+        ("clipped", "max(min(mod(T,8),1,4-mod(T,8)),-1,mod(T,8)-8)"),
+    ):
+        slots = {}
+        if _match(ast.parse(pattern, mode="eval").body, node, slots):
+            break
+    else:
+        return None
+    for pattern, x, y, rx, ry in (
+        ("P*x", 1, 0, False, False),
+        ("P*y", 0, 1, False, False),
+        ("P*(x+sqrt(D)*y)", 1, 1, False, True),
+        ("P*(x-sqrt(D)*y)", 1, -1, False, True),
+        ("P*sqrt(D)*(x+y)", 1, 1, True, True),
+        ("P*sqrt(D)*(x-y)", 1, -1, True, True),
+    ):
+        phase = {}
+        if _match(ast.parse(pattern, mode="eval").body, slots["T"], phase):
+            p = _rate(phase["P"])
+            d = _rate(phase["D"]) if "D" in phase else 1
+            if p and d:
+                return kind, p * x, p * y, d if rx else 1, d if ry else 1
+    return None
+
+
+class _RadialWaveSum(_RadialThreshold):
+    def __init__(self, ops, a, b, n, offset, terms):
+        super().__init__(ops, a, b)
+        self.one = ops.point(1)
+        self.half = ops.point(0.5)
+        self.factor = ops.div(self.one, ops.point(n))
+        self.offset = offset
+        self.rate_value = a / b
+        self.n = n
+        self.terms = []
+        self.nominal = []
+
+        def coefficient(k, d):
+            return ops.mul(ops.point(k), ops.sqrt(ops.point(d))) if k else None
+
+        for kind, p, q, r, s in terms:
+            self.terms.append((kind, coefficient(p, r), coefficient(q, s)))
+            self.nominal.append((kind, p * math.sqrt(r), q * math.sqrt(s)))
+
+        # Only the exact triple 2u, u+v, u-v with half weight
+        # and offset admits the two independent axis sections below.
+        self.coupled = False
+        if offset and n == 2 and len(terms) == 3:
+            _, p, q, r, s = terms[1]
+            if (
+                p > 0 and q == p and r == 1
+                and terms[0] == ("distance", 2*p, 0, 1, 1)
+                and terms[2] == ("distance", p, -p, 1, s)
+            ):
+                self.coupled = True
+                self.slope = ops.point(p)
+                self.minimum = ops.div(self.scale, ops.point(2 * p))
+                self.terms = [
+                    ("distance", ops.point(p), None),
+                    ("distance", None, coefficient(p, s)),
+                ]
+
+        @lru_cache(maxsize=4096)
+        def axis(i, lo, hi):
+            kind, u, v = self.terms[i]
+            return self.wave(kind, ops.mul(u if v is None else v, ops.make(lo, hi)))
+
+        self.axis = axis
+
+    def cover(self, x, y):
+        # If |kx| <= 1 the coupled threshold is at most 1-2k|x|.
+        # For x != 0 and N >= 1/(pi*k), atan(|x|/N) <= |x|/N
+        # puts the left side at or above this bound. x=0 is undefined.
+        if self.coupled and x.lo <= 0 <= x.hi:
+            if (
+                self.ops.mul(self.slope, self.ops.abs(x)).hi <= 1
+                and self.numerator(x, y).lo >= self.minimum.hi
+            ):
+                return Ternary.ABSENT
+        return super().cover(x, y)
+
+    def wave(self, kind, t):
+        ops = self.ops
+        if kind == "sin":
+            return ops.sin(t)
+        if kind == "cos":
+            return ops.cos(t)
+        if kind == "distance":
+            return _quarter_wave(t, ops)
+        # W(t-1) peaks at 1. Doubling its width and height and
+        # clamping both ends gives the flat parts [1,3] and [5,7].
+        if kind == "tent":
+            return _quarter_wave(ops.sub(t, self.one), ops)
+        w = _quarter_wave(ops.sub(ops.mul(t, self.half), self.one), ops)
+        return ops.max(ops.point(-1), ops.min(self.one, ops.add(w, w)))
+
+    def right(self, x, y):
+        ops = self.ops
+        if self.coupled:
+            # Put p = d(u), q = d(v) for distance to 4Z. Then
+            # d(2u) = 2 min(p,2-p) and the diagonal distances sum to
+            # |p-q| + min(p+q,4-p-q). With a=1-p and b=1-q, splitting
+            # at p=1 and p+q=2 gives the two monotone pieces below.
+            a = self.axis(0, x.lo, x.hi)
+            b = self.axis(1, y.lo, y.hi)
+            twice, both = ops.add(a, a), ops.add(a, b)
+            rising = ops.min(twice, both)
+            falling = ops.neg(ops.max(twice, both))
+            return ops.sub(ops.max(ops.point(0), ops.max(rising, falling)), self.one)
+        total = ops.point(0)
+        for i, (kind, u, v) in enumerate(self.terms):
+            if u is None or v is None:
+                z = y if u is None else x
+                value = self.axis(i, z.lo, z.hi)
+            else:
+                value = self.wave(kind, ops.add(ops.mul(u, x), ops.mul(v, y)))
+            total = ops.add(total, value)
+        result = ops.mul(self.factor, total)
+        return ops.sub(result, self.half) if self.offset else result
+
+    def score(self, x, y):
+        if not x:
+            return -math.inf
+        total = 0.0
+        for kind, u, v in self.nominal:
+            t = u * x + v * y
+            if kind == "sin":
+                total += math.sin(t)
+            elif kind == "cos":
+                total += math.cos(t)
+            elif kind == "distance":
+                total += abs(t % 4 - 2) - 1
+            elif kind == "tent":
+                total += abs((t - 1) % 4 - 2) - 1
+            else:
+                total += max(-1, min(1, abs((t - 2) % 8 - 4) - 2))
+        z = math.cbrt(math.cbrt(math.sin(self.rate_value * math.hypot(x, y))))
+        return total / self.n - 0.5 * self.offset - 2 / math.pi * math.atan2(y * z, abs(x))
+
+
+class _RadialCosines(_RadialThreshold):
     def __init__(
         self, ops: _IntervalOps, a: int, b: int, p: int, q: int, d: int, kind: str,
     ) -> None:
@@ -212,14 +409,6 @@ class _RadialCosines(_RadialAngle):
             )
         total = ops.add(a, ops.add(b, c))
         return ops.sub(ops.mul(self.half, total), self.half)
-
-    def cover(self, x: _CInterval, y: _CInterval) -> Ternary:
-        if x.lo == x.hi == 0:
-            return Ternary.ABSENT
-        state = _strict(self.left(x, y), self.right(x, y))
-        if state == Ternary.PRESENT and x.lo <= 0 <= x.hi:
-            return Ternary.UNDECIDED
-        return state
 
     def score(self, x: float, y: float) -> float:
         if not x:
