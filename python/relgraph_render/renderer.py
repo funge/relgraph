@@ -53,6 +53,7 @@ from relgraph_render._engine.proofs.separable_inequality import (
     _separable_inequality,
 )
 from relgraph_render._engine.proofs.shared_comparison import _shared_comparison
+from relgraph_render._engine.proofs.polar_remainder import _polar_remainder
 from relgraph_render._engine.proofs.radial_levels import _radial_levels
 from relgraph_render._engine.proofs.radial_comparisons import _radial_comparison
 from relgraph_render._engine.proofs.sector_chords import _sector_chords
@@ -471,6 +472,14 @@ class ProgressiveRenderer:
             _radial_comparison(self.formula, self._wave_region_plan, self.ops, self._staggered_grid)
             if preview and self._trig_phase_proof is None
             and undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
+            else None
+        )
+        self._polar_remainder = (
+            _polar_remainder(self.formula, self.ops)
+            if preview and self.max_subdivision_depth is None
+            and undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
+            and self._trig_phase_proof is None and self._remainder_waves is None
+            and all(abs(v) <= 1024 for v in self.bounds)
             else None
         )
         self._radial_levels = (
@@ -1396,6 +1405,12 @@ class ProgressiveRenderer:
                 self._foreground_search = tiles
                 self._foreground_limit = 32768
                 self._foreground_sample = 64
+            elif self._polar_remainder is not None and not self._record_classification_boxes:
+                self._foreground_search = self._polar_remainder.batches(
+                    self._x_edges, self._y_edges, self._data
+                )
+                self._foreground_limit = 32768
+                self._foreground_sample = 64
             elif blank and len(self._preview_deferred) >= 64:
                 if self._preview_union_points and _point_relations_resources(
                     self.formula.constraints, max_nodes=384
@@ -1497,6 +1512,7 @@ class ProgressiveRenderer:
                     elif (
                         (direct := (
                             self._radial_comparison or self._shared_comparison or self._radial_levels
+                            or self._polar_remainder
                         )) is not None
                         and (uniform := direct.classify(x, y)) is not None
                     ):
@@ -3215,6 +3231,7 @@ class ProgressiveRenderer:
                     or self._sector_chords is not None
                     or self._radial_comparison is not None
                     or self._remainder_waves is not None
+                    or self._polar_remainder is not None
                     or self._radial_levels is not None
                     or self._shared_comparison is not None
                     or self._projected_sum is not None
@@ -4725,7 +4742,7 @@ class ProgressiveRenderer:
                     proof_path = f"sector_chords_{state.name.lower()}"
                     return state
             plan = (
-                self._projected_sum or self._remainder_waves
+                self._projected_sum or self._remainder_waves or self._polar_remainder
                 or self._radial_comparison or self._shared_comparison or self._radial_levels
             )
             if plan is not None and profile_source in (
@@ -4755,6 +4772,7 @@ class ProgressiveRenderer:
                     self._record_classification(state)
                     family = (
                         "projected_sum" if self._projected_sum is not None
+                        else "polar_remainder" if self._polar_remainder is not None
                         else "radial_levels" if self._radial_levels is not None
                         else "shared_comparison" if self._shared_comparison is not None
                         else "radial" if self._radial_comparison is not None else "remainder_waves"
