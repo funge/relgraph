@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from relgraph_render._engine.evaluation.context import _IntervalOps
 from relgraph_render._engine.formulas.model import parse_formula
 from relgraph_render._engine.intervals.logic import Ternary
-from relgraph_render._engine.proofs.shared_comparison import _pairs, _shared_comparison
+from relgraph_render._engine.proofs.shared_comparison import _pairs, _ray_hit, _shared_comparison
 from relgraph_render.renderer import ProgressiveRenderer
 
 
@@ -38,6 +38,101 @@ class ComparisonTests(unittest.TestCase):
 
     def compile(self, source):
         return _shared_comparison(parse_formula(source, optimize_for_rendering=True), self.ops)
+
+    @staticmethod
+    def ranks(a="x+y", b="y-x", threshold="1"):
+        g = "gcd(x,y)"
+        selectors = (
+            f"max({g},{a},{b})",
+            f"max(min({g},{a}),min({g},{b}),min({a},{b}))",
+            f"min({g},{a},{b})",
+        )
+        return " or ".join(
+            f"floor(2+sin(sqrt(x**2+y**2)))={k};{expr}>{threshold}"
+            for k, expr in enumerate(selectors, 1)
+        )
+
+    def test_require_complete_ranks_and_total_leaves(self):
+        source = self.ranks()
+        self.assertIsNotNone(self.compile(source))
+        for other in (
+            source.split(" or ", 1)[1], source + ";x>0", source + " or x=0",
+            source.replace("=3;", "=2;"), source.replace("sin(", "cos(", 1),
+            source.replace("x**2", "x**3", 1), source.replace("x+y", "x-y", 1),
+            source.replace("min(x+y,y-x)", "min(gcd(x,y),y-x)"),
+            source.replace("gcd(x,y)", "gcd(x,x)", 1),
+            source.replace(">1", ">=1", 1), source.replace(">1", ">2", 1),
+            self.ranks(a="x/y"), self.ranks(a="sqrt(x)"), self.ranks(b="1/x"),
+            self.ranks(threshold="1.0000000000000001"), self.ranks(threshold="0"),
+            self.ranks(threshold="x"),
+        ):
+            self.assertNotEqual(other, source)
+            self.assertIsNone(self.compile(other), other)
+
+    def test_projected_ray_intersection_matches_primitive_directions(self):
+        from fractions import Fraction
+
+        def hit(x, y, t):
+            for p, q in itertools.product(range(-4, 5), repeat=2):
+                if math.gcd(p, q) != 1:
+                    continue
+                lo, hi = Fraction(t), Fraction(5)
+                for interval, c in ((x, p), (y, q)):
+                    if not c:
+                        if not interval.lo <= 0 <= interval.hi:
+                            break
+                        continue
+                    a, b = (Fraction(v)/c for v in (interval.lo, interval.hi))
+                    lo, hi = max(lo, min(a, b)), min(hi, max(a, b))
+                else:
+                    if hi > t and lo <= hi:
+                        return True
+            return False
+
+        for i, j in itertools.product(range(-8, 9, 2), repeat=2):
+            for w, h in ((0, 0), (0.25, 0.5), (0.5, 0)):
+                x = self.box(i/2, i/2+w)
+                y = self.box(j/2, j/2+h)
+                for threshold in (1, 2):
+                    self.assertEqual(_ray_hit(x, y, threshold), hit(x, y, threshold))
+        one = self.point(1)
+        above = self.point(math.nextafter(1, 2))
+        self.assertFalse(_ray_hit(one, one, 1))
+        self.assertTrue(_ray_hit(above, above, 1))
+        self.assertFalse(_ray_hit(above, one, 1))
+        self.assertFalse(_ray_hit(self.point(0), self.point(0), 1))
+
+    def test_ray_witness_needs_owned_coordinates_and_other_votes(self):
+        plan = self.compile(self.ranks())
+        # Rank two. Only x+y passes throughout and only x=y has a divisor >1.
+        axis = self.box(1.5, 1.75)
+        lo, hi = self.point(1.5), self.point(1.75)
+        self.assertEqual(plan.classify(axis, axis), Ternary.UNDECIDED)
+        self.assertEqual(plan.classify(axis, axis, lo, lo), Ternary.PRESENT)
+        for wx in (hi, self.box(1.75, 1.5), self.point(2)):
+            self.assertEqual(plan.classify(axis, axis, wx, lo), Ternary.UNDECIDED)
+        self.assertEqual(plan.classify(hi, lo), Ternary.ABSENT)
+        self.assertEqual(plan.classify(lo, lo, lo, lo), Ternary.PRESENT)
+        tied = self.point(1)
+        self.assertEqual(plan.classify(tied, tied, tied, tied), Ternary.ABSENT)
+        self.assertEqual(plan.classify(self.point(0), self.point(0)), Ternary.ABSENT)
+        # Negative sine requires only the ray. Its hit is still not uniform.
+        neg = self.box(-3.5, -3.25)
+        self.assertEqual(plan.classify(neg, neg), Ternary.UNDECIDED)
+        self.assertEqual(plan.classify(neg, neg, neg, neg), Ternary.PRESENT)
+
+    def test_rank_three_at_isolated_maximum(self):
+        plan = self.compile(self.ranks(b="x-y"))
+        # The closed radius range straddles pi/2. Both smooth terms pass,
+        # but 0 < y < 1 rules out a third vote at the peak.
+        x, y = self.box(1.5, 1.6), self.point(0.25)
+        self.assertEqual(plan.classify(x, y), Ternary.UNDECIDED)
+        self.assertEqual(plan.classify(x, y, x, y), Ternary.PRESENT)
+        self.assertEqual(plan.classify(self.point(1.5), y), Ternary.PRESENT)
+        self.assertIsNone(plan.classify(self.point(32), y))
+        self.ops._cooperative_control = Mock(side_effect=InterruptedError)
+        with self.assertRaises(InterruptedError):
+            plan.classify(x, y)
 
     def test_both_ranks_with_ties(self):
         terms = ("x", "y", "x+y", "1")

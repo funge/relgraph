@@ -13,6 +13,7 @@ from ..evaluation.context import _IntervalOps
 from ..formulas.model import _Formula, _expression_cache_key
 from ..intervals.kernel import _CInterval
 from ..intervals.logic import Ternary
+from .pattern import _match
 from .monotonic import _monotonic_expression_plan, _monotonic_upper_bound
 
 
@@ -51,7 +52,11 @@ def _pairs(node: ast.Call, inner: str) -> tuple[ast.expr, ...] | None:
 type _Step = tuple[int, Callable[[list[_CInterval]], _CInterval]]
 
 
-def _shared_comparison(formula: _Formula, ops: _IntervalOps) -> _SharedComparison | None:
+def _shared_comparison(
+    formula: _Formula, ops: _IntervalOps,
+) -> _SharedComparison | _RadialRank | None:
+    if len(formula.alternatives) == 3:
+        return _radial_rank(formula, ops)
     if len(formula.alternatives) != 1 or len(formula.alternatives[0]) != 1:
         return None
     rel = formula.alternatives[0][0]
@@ -62,6 +67,12 @@ def _shared_comparison(formula: _Formula, ops: _IntervalOps) -> _SharedCompariso
     for a, b in ((left, right), (right, left)):
         if _integer(b) == 0 and isinstance(a, ast.BinOp) and isinstance(a.op, ast.Mult):
             return None
+    return _compile_pair(left, right, ops, require_shared=True)
+
+
+def _compile_pair(
+    left: ast.expr, right: ast.expr, ops: _IntervalOps, *, require_shared: bool,
+) -> _SharedComparison | None:
     for count, _ in enumerate(n for root in (left, right) for n in ast.walk(root)):
         if count >= 1024:
             return None
@@ -148,11 +159,11 @@ def _shared_comparison(formula: _Formula, ops: _IntervalOps) -> _SharedCompariso
         roots = visit(left), visit(right)
     except _Decline:
         return None
-    if not shared or 1 not in dependencies or 2 not in dependencies:
+    if (require_shared and not shared) or 1 not in dependencies or 2 not in dependencies:
         return None
     x, y = (dependencies.index(k) for k in (1, 2))
     upper = ()
-    if dependencies[roots[1]] == 0:
+    if require_shared and dependencies[roots[1]] == 0:
         upper = _upper_plans(left)
     return _SharedComparison(ops, initial, x, y, groups, roots, upper)
 
@@ -198,14 +209,19 @@ class _SharedComparison:
             _run(data, steps)
             return ((i, data[i]), *((j, data[j]) for j, _ in steps))
 
-        def cover(x, y):
+        def bounds(x, y):
             data = initial.copy()
             for i, value in axis(1, x.lo, x.hi):
                 data[i] = value
             for i, value in axis(2, y.lo, y.hi):
                 data[i] = value
             _run(data, groups[3])
-            a, b = data[roots[0]], data[roots[1]]
+            return data[roots[0]], data[roots[1]]
+
+        self.bounds = bounds
+
+        def cover(x, y):
+            a, b = bounds(x, y)
             if a.hi <= b.lo:
                 return Ternary.ABSENT
             if a.lo > b.hi:
@@ -245,6 +261,125 @@ class _SharedComparison:
                         break
                 else:
                     return Ternary.ABSENT
+            return Ternary.UNDECIDED
+        except _Decline:
+            return None
+
+
+def _radial_rank(formula: _Formula, ops: _IntervalOps) -> _RadialRank | None:
+    # Tupper §4.9. Require the entire expansion, including every
+    # pair in the second rank and the same threshold and leaves.
+    slots = {}
+    guard = ast.parse("floor(sin(sqrt(x**2+y**2)))+2", mode="eval").body
+    patterns = (
+        "max(gcd(x,y),A,B)",
+        "max(min(gcd(x,y),A),min(gcd(x,y),B),min(A,B))",
+        "min(gcd(x,y),A,B)",
+    )
+    for k, (branch, pattern) in enumerate(zip(formula.alternatives, patterns, strict=True), 1):
+        if len(branch) != 2:
+            return None
+        band, test = branch
+        if not (
+            band.operator == "=" and _integer(band.right) == k
+            and _match(guard, band.left, slots)
+            and test.operator == ">" and _match(ast.Name(id="C"), test.right, slots)
+            and _match(ast.parse(pattern, mode="eval").body, test.left, slots)
+        ):
+            return None
+    threshold = _integer(slots["C"])
+    if not threshold or threshold < 0:
+        return None
+    pair = _compile_pair(slots["A"], slots["B"], ops, require_shared=False)
+    return _RadialRank(ops, pair.bounds, threshold) if pair is not None else None
+
+
+def _ray_hit(x: _CInterval, y: _CInterval, threshold: int) -> bool:
+    """Intersect the closed box with (dp,dq), d > threshold, p,q integral."""
+    def magnitude(lo, hi):
+        return max(0, lo, -hi), max(hi, -lo)
+
+    xl, xh = magnitude(x.lo, x.hi)
+    yl, yh = magnitude(y.lo, y.hi)
+    if not xl or not yl:
+        return (not xl and yh > threshold) or (not yl and xh > threshold)
+    if min(xh, yh) <= threshold:
+        return False
+    # Common dyadic units preserve singleton contacts. Primitive directions
+    # suffice, but a nonprimitive hit also supplies a valid common divisor.
+    pairs = [v.as_integer_ratio() for v in (xl, xh, yl, yh)]
+    scale = max(d for _, d in pairs)
+    a, b, c, d = (v * (scale // den) for v, den in pairs)
+    limit = threshold * scale
+    q_max = (d - 1) // limit
+    # Both d-intervals reach past the strict threshold. They intersect
+    # iff c*p/b <= q <= d*p/a. At most 30 positive p in this viewport.
+    for p in range(1, (b - 1) // limit + 1):
+        if (c * p + b - 1) // b <= min(q_max, d * p // a):
+            return True
+    return False
+
+
+class _RadialRank:
+    def __init__(self, ops, bounds, threshold):
+        self.ops = ops
+        self.bounds = bounds
+        self.threshold = threshold
+
+        @lru_cache(maxsize=4096)
+        def square(lo, hi):
+            v = ops.abs(ops.make(lo, hi))
+            return ops.mul(v, v)
+
+        self.square = square
+
+        @lru_cache(maxsize=8192)
+        def point(a, b):
+            need, _ = self.required(ops.point(a), ops.point(b))
+            return need <= 0
+
+        self.point = point
+
+    def required(self, x, y):
+        """Greatest and least number of further votes required."""
+        ops = self.ops
+        r2 = ops.add(self.square(x.lo, x.hi), self.square(y.lo, y.hi))
+        s = ops.sin(ops.sqrt(r2))
+        _finite(s)
+        # Do not round 2+s to an integer. The third rank is reached
+        # only at a peak, and a bound touching it must include that rank.
+        low = 1 if s.lo < 0 else 2 if s.lo < 1 else 3
+        high = 1 if s.hi < 0 else 2 if s.hi < 1 else 3
+        a, b = self.bounds(x, y)
+        t = self.threshold
+        return high - (a.lo > t) - (b.lo > t), low - (a.hi > t) - (b.hi > t)
+
+    def classify(self, x, y, wx=None, wy=None):
+        # Even the full signed coefficient lattice stays below 4096.
+        if not (-31 <= x.lo <= x.hi <= 31 and -31 <= y.lo <= y.hi <= 31):
+            return None
+        self.ops.cooperate()
+        try:
+            need, least = self.required(x, y)
+            if least > 1 or (least == 1 and not _ray_hit(x, y, self.threshold)):
+                return Ternary.ABSENT
+            if wx is None and wy is None:
+                return Ternary.PRESENT if need <= 0 else Ternary.UNDECIDED
+            if not (
+                wx is not None and wy is not None
+                and x.lo <= wx.lo <= wx.hi <= x.hi and y.lo <= wy.lo <= wy.hi <= y.hi
+            ):
+                return Ternary.UNDECIDED
+            # One ray hit is never a region proof. Every other required
+            # vote must hold at the same point of the inward rectangle.
+            if need <= 0 or (need == 1 and _ray_hit(wx, wy, self.threshold)):
+                return Ternary.PRESENT
+            if least <= 0:
+                for a in (wx.lo, wx.hi):
+                    for b in (wy.lo, wy.hi):
+                        self.ops.cooperate()
+                        if self.point(a, b):
+                            return Ternary.PRESENT
             return Ternary.UNDECIDED
         except _Decline:
             return None
