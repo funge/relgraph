@@ -52,6 +52,7 @@ from relgraph_render._engine.proofs.separable_inequality import (
     _separable_batches,
     _separable_inequality,
 )
+from relgraph_render._engine.proofs.shared_comparison import _shared_comparison
 from relgraph_render._engine.proofs.radial_comparisons import _radial_comparison
 from relgraph_render._engine.proofs.sector_chords import _sector_chords
 from relgraph_render._engine.proofs.remainder_waves import _remainder_waves
@@ -469,6 +470,18 @@ class ProgressiveRenderer:
             _radial_comparison(self.formula, self._wave_region_plan, self.ops, self._staggered_grid)
             if preview and self._trig_phase_proof is None
             and undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
+            else None
+        )
+        self._shared_comparison = (
+            _shared_comparison(self.formula, self.ops)
+            if preview and undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
+            and self.max_subdivision_depth is None
+            and self._trig_phase_proof is None
+            and self._sine_region_plan is None
+            and self._projected_sum is None
+            and self._radial_comparison is None
+            and self._sector_chords is None
+            and self._remainder_waves is None
             else None
         )
         self._sign_union = (
@@ -1464,8 +1477,8 @@ class ProgressiveRenderer:
                             negative_base, x, y, x, y, self.ops, False
                         )
                     elif (
-                        self._radial_comparison is not None
-                        and (uniform := self._radial_comparison.classify(x, y)) is not None
+                        (direct := self._radial_comparison or self._shared_comparison) is not None
+                        and (uniform := direct.classify(x, y)) is not None
                     ):
                         # Tupper §4.4.1. No point proposal on a preview tile.
                         state = uniform
@@ -3182,6 +3195,7 @@ class ProgressiveRenderer:
                     or self._sector_chords is not None
                     or self._radial_comparison is not None
                     or self._remainder_waves is not None
+                    or self._shared_comparison is not None
                     or self._projected_sum is not None
                     or (self._cosine_sections is not None and bool(self._cosine_sections.tables))
                 )
@@ -4689,7 +4703,10 @@ class ProgressiveRenderer:
                     self._record_classification(state)
                     proof_path = f"sector_chords_{state.name.lower()}"
                     return state
-            plan = self._projected_sum or self._remainder_waves or self._radial_comparison
+            plan = (
+                self._projected_sum or self._remainder_waves
+                or self._radial_comparison or self._shared_comparison
+            )
             if plan is not None and profile_source in (
                 "region", "region_pixel", "cheap_pixel", "cheap_region_pixel",
                 "early_region_preflight", "region_probe", "pixel_box",
@@ -4717,6 +4734,7 @@ class ProgressiveRenderer:
                     self._record_classification(state)
                     family = (
                         "projected_sum" if self._projected_sum is not None
+                        else "shared_comparison" if self._shared_comparison is not None
                         else "radial" if self._radial_comparison is not None else "remainder_waves"
                     )
                     proof_path = f"{family}_{state.name.lower()}"
