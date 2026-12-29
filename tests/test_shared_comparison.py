@@ -10,7 +10,9 @@ from unittest.mock import Mock
 from relgraph_render._engine.evaluation.context import _IntervalOps
 from relgraph_render._engine.formulas.model import parse_formula
 from relgraph_render._engine.intervals.logic import Ternary
-from relgraph_render._engine.proofs.shared_comparison import _pairs, _ray_hit, _shared_comparison
+from relgraph_render._engine.proofs.shared_comparison import (
+    _ContinuousEquality, _pairs, _ray_hit, _shared_comparison,
+)
 from relgraph_render.renderer import ProgressiveRenderer
 
 
@@ -38,6 +40,52 @@ class ComparisonTests(unittest.TestCase):
 
     def compile(self, source):
         return _shared_comparison(parse_formula(source, optimize_for_rendering=True), self.ops)
+
+    def test_cosine_band_requires_exact_open_threshold(self):
+        lhs = "cos(sin(x+y)-cos(x-y))"
+        for source in (lhs + ">0.75", "0.75<" + lhs):
+            plan = self.compile(source)
+            self.assertLessEqual(plan.width.lo, math.acos(0.75))
+            self.assertGreaterEqual(plan.width.hi, math.acos(0.75))
+        for source in (
+            lhs + ">1.00000000000000001", lhs + ">1.0", lhs + ">0.0",
+            lhs + ">=0.75", lhs + "<0.75", lhs + ">x", lhs + ">0.75;x>0",
+            lhs + ">0.75 or y=0", "cos(sin(x+y)+cos(x-y))>0.75",
+            "cos((x+y)-cos(x-y))>0.75", "cos(sin(x/y)-cos(x-y))>0.75",
+            "cos(sin(sqrt(x+y))-cos(x-y))>0.75", "cos(sin(x)-cos(y))>0.75",
+            "cos(sin(floor(x+y))-cos(x-y))>0.75",
+        ):
+            self.assertIsNone(self.compile(source), source)
+        # This decimal rounds to one in binary64 but is strictly smaller.
+        plan = self.compile("cos(sin(x+y)-sin(x-y))>0.99999999999999999")
+        zero = self.point(0)
+        self.assertEqual(plan.classify(zero, zero, zero, zero), Ternary.PRESENT)
+
+    def test_cosine_band_needs_a_contained_hit(self):
+        plan = self.compile("cos(sin(x+y)-sin(x-y))>0.999")
+        x, y = self.point(0), self.box(-0.25, 0.25)
+        self.assertEqual(plan.classify(x, y), Ternary.UNDECIDED)
+        # Both endpoints miss. The segment between them crosses zero.
+        for b in (y.lo, y.hi):
+            self.assertEqual(plan.classify(x, self.point(b)), Ternary.ABSENT)
+        self.assertEqual(plan.classify(x, y, x, y), Ternary.PRESENT)
+        self.assertEqual(plan.classify(x, y, x, self.point(0.01)), Ternary.PRESENT)
+        for inner in (self.box(-1, 1), self.box(0.25, -0.25), self.point(0.25)):
+            self.assertEqual(plan.classify(x, y, x, inner), Ternary.UNDECIDED)
+        self.assertIsNone(plan.classify(self.point(-1025), y))
+        self.ops._cooperative_control = Mock(side_effect=[None, InterruptedError])
+        with self.assertRaises(InterruptedError):
+            plan.classify(x, y, x, y)
+
+    def test_cosine_band_strict_ties_and_uncertain_endpoints(self):
+        zero = self.point(0)
+        for endpoint in (-0.5, 0.5):
+            bounds = Mock(return_value=(self.point(endpoint), zero))
+            exact = _ContinuousEquality(self.ops, bounds, self.point(0.5))
+            self.assertEqual(exact.classify(zero, zero, zero, zero), Ternary.ABSENT)
+            uncertain = self.box(0.5, math.nextafter(0.5, 1))
+            plan = _ContinuousEquality(self.ops, bounds, uncertain)
+            self.assertEqual(plan.classify(zero, zero, zero, zero), Ternary.UNDECIDED)
 
     def test_floor_phase_strip_ownership(self):
         plus = "sin(3**floor(y)*x+pi/2*(y-floor(y))-pi/2)=0"

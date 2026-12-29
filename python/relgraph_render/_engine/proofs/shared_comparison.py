@@ -10,7 +10,8 @@ from collections.abc import Callable
 from functools import lru_cache
 
 from ..evaluation.context import _IntervalOps
-from ..formulas.model import _Formula, _expression_cache_key
+from ..formulas.model import _Formula, _exact_decimal_fraction, _expression_cache_key
+from ..intervals.core import _fraction_interval
 from ..intervals.kernel import _CInterval
 from ..intervals.logic import Ternary
 from .floor_phases import _FloorPhases, _floor_phases
@@ -81,11 +82,37 @@ def _shared_comparison(
     if rel.operator not in (">", "<"):
         return None
     left, right = (rel.left, rel.right) if rel.operator == ">" else (rel.right, rel.left)
+    if isinstance(left, ast.Call) and isinstance(right, ast.Constant):
+        band = _cosine_band(left, right, ops)
+        if band is not None:
+            return band
     # Keep the existing product witnesses and factor searches.
     for a, b in ((left, right), (right, left)):
         if _integer(b) == 0 and isinstance(a, ast.BinOp) and isinstance(a.op, ast.Mult):
             return _polar_product(formula, ops)
     return _compile_pair(left, right, ops, require_shared=not _paired_phases(left, right))
+
+
+def _cosine_band(left: ast.Call, right: ast.Constant, ops: _IntervalOps) -> _ContinuousEquality | None:
+    # Tupper §§3.2.11, 3.2.15. Both terms are in [-1,1], so the
+    # magnitude of their difference stays on [0, pi), where cos decreases.
+    c = _exact_decimal_fraction(right)
+    if c is None or not 0 < c < 1:
+        return None
+    terms = {}
+    if not _match(ast.parse("cos(A-B)", mode="eval").body, left, terms):
+        return None
+    a, b = terms["A"], terms["B"]
+    if not all(isinstance(t, ast.Call) and isinstance(t.func, ast.Name)
+               and t.func.id in ("sin", "cos") for t in (a, b)):
+        return None
+    pair = _compile_pair(a, b, ops, require_shared=False, equality=True)
+    if pair is None:
+        return None
+    width = ops.elementary("acos", _fraction_interval(c, ops))
+    if not 0 <= width.lo <= width.hi < math.inf:
+        return None
+    return _ContinuousEquality(ops, pair.bounds, width)
 
 
 def _paired_phases(left: ast.expr, right: ast.expr) -> bool:
@@ -326,13 +353,17 @@ class _SharedComparison:
 class _ContinuousEquality:
     """Tupper §§4.2.4–6. Only a contained chord can certify a crossing."""
 
-    def __init__(self, ops, bounds):
+    def __init__(self, ops, bounds, width: _CInterval | None = None):
+        self.width = width
         self.ops = ops
         self.bounds = bounds
 
         @lru_cache(maxsize=8192)
         def sign(a, b):
             left, right = bounds(ops.point(a), ops.point(b))
+            if width is not None and ops.abs(ops.sub(left, right)).hi < width.lo:
+                # An attained point in the open band suffices, even off center.
+                return 0
             if left.hi < right.lo:
                 return -1
             if left.lo > right.hi:
@@ -352,7 +383,10 @@ class _ContinuousEquality:
         self.ops.cooperate()
         try:
             a, b = self.bounds(x, y)
-            if a.hi < b.lo or b.hi < a.lo:
+            if self.width is not None:
+                if self.ops.abs(self.ops.sub(a, b)).lo >= self.width.hi:
+                    return Ternary.ABSENT
+            elif a.hi < b.lo or b.hi < a.lo:
                 return Ternary.ABSENT
             if not (
                 wx is not None and wy is not None
