@@ -39,6 +39,77 @@ class ComparisonTests(unittest.TestCase):
     def compile(self, source):
         return _shared_comparison(parse_formula(source, optimize_for_rendering=True), self.ops)
 
+    def test_floor_phase_strip_ownership(self):
+        plus = "sin(3**floor(y)*x+pi/2*(y-floor(y))-pi/2)=0"
+        minus = plus.replace("+pi", "-pi")
+        zero, one = self.point(0), self.point(1)
+        row = self.box(0, 1)
+        for source in (plus, minus, plus + " or " + minus):
+            plan = self.compile(source)
+            # At x=0 an integer is reached only at the excluded upper cut.
+            self.assertEqual(plan.classify(zero, row, zero, row), Ternary.ABSENT)
+            # The next strip owns the cut and contributes a singleton row.
+            x = self.box(0.52, 0.53)
+            self.assertEqual(plan.classify(x, one, x, one), Ternary.PRESENT)
+        plan = self.compile(minus)
+        x = self.box(0.52, 0.53)
+        self.assertEqual(plan.classify(x, row, x, row), Ternary.PRESENT)
+        self.assertEqual(plan.classify(x, row, x, zero), Ternary.UNDECIDED)
+        self.assertEqual(plan.classify(x, self.box(0, 0.99)), Ternary.ABSENT)
+        x, y = self.box(-4.8, -4.6), self.point(-1)
+        self.assertEqual(plan.classify(x, y, x, y), Ternary.PRESENT)
+        self.assertIsNone(plan.classify(x, self.point(-33)))
+        self.assertIsNone(plan.classify(self.point(1025), y))
+        self.ops._cooperative_control = Mock(side_effect=[None, InterruptedError])
+        with self.assertRaises(InterruptedError):
+            plan.classify(zero, row)
+
+    def test_floor_phase_exact_contact_and_inward_bounds(self):
+        source = "sin(3**floor(y)*x+pi/2*(y-floor(y))-pi/4)=0"
+        plan = self.compile(source)
+        x, y = self.point(0), self.point(-0.5)
+        self.assertEqual(plan.classify(x, y), Ternary.UNDECIDED)
+        self.assertEqual(plan.classify(x, y, x, y), Ternary.PRESENT)
+        self.assertEqual(plan.classify(x, y, self.box(-1, 1), y), Ternary.UNDECIDED)
+        self.assertEqual(plan.classify(x, y, x, self.box(0, -1)), Ternary.UNDECIDED)
+        swapped = self.compile(source.translate(str.maketrans("xy", "yx")))
+        self.assertEqual(swapped.classify(y, x, y, x), Ternary.PRESENT)
+        near = self.point(math.pi / 4)
+        self.assertEqual(plan.classify(near, x, near, x), Ternary.UNDECIDED)
+
+    def test_floor_phase_rejects_unmatched_branches(self):
+        a = "sin(3**floor(y)*x+pi/2*(y-floor(y))-pi/4)=0"
+        for other in (
+            a.replace("3**", "5**"), a.replace("pi/2", "pi/3"),
+            a.replace("pi/4", "pi/5"), a.replace("3**", "x**"),
+            a.replace("pi/4", "pi/x"), a.replace("pi/2", "pi/2.00000000000000001"),
+            a.replace("y-floor(y)", "y-floor(x)"), a.replace("*x", "*y"),
+            a.replace("sin", "cos"), a.replace("=0", ">0"), a + ";y>0",
+            a.replace("=0", "=0.0"), a.replace("=0", "=1e-400"),
+            "x=0", a + " or " + a,
+        ):
+            self.assertIsNone(self.compile(a + " or " + other), other)
+
+    def test_floor_phase_sub_ulp_pixel(self):
+        for preview, depth, mode in (
+            (False, None, "strict"), (True, 5, "strict"),
+            (True, None, "removable_limits"), (True, None, "strict"),
+        ):
+            renderer = ProgressiveRenderer(
+                "sin(3**floor(y)*x+pi/2*(y-floor(y))-pi/4)=0",
+                bounds=(1, math.nextafter(1, 2), -1, 1), width=4, height=1,
+                library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                preview=preview, max_subdivision_depth=depth, undefined_point_mode=mode,
+            )
+            self.assertEqual(renderer._shared_comparison is not None,
+                             preview and depth is None and mode == "strict")
+        edges = renderer._x_edges
+        inner = renderer.ops.make(edges[1][1], edges[2][0])
+        self.assertTrue(renderer.ops.is_empty(inner))
+        outer = renderer.ops.make(edges[1][0], edges[2][1])
+        y = self.box(-1, 1)
+        self.assertEqual(renderer._shared_comparison.classify(outer, y, inner, y), Ternary.UNDECIDED)
+
     def test_equalities_require_total_continuous_mixed_operands(self):
         a = "sqrt(abs(x**2-y))"
         b = "x**2+y"

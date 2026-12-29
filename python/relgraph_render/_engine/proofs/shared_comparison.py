@@ -13,6 +13,7 @@ from ..evaluation.context import _IntervalOps
 from ..formulas.model import _Formula, _expression_cache_key
 from ..intervals.kernel import _CInterval
 from ..intervals.logic import Ternary
+from .floor_phases import _FloorPhases, _floor_phases
 from .pattern import _match
 from .polar_products import _PolarProduct, _polar_product
 from .monotonic import _monotonic_expression_plan, _monotonic_upper_bound
@@ -55,7 +56,11 @@ type _Step = tuple[int, Callable[[list[_CInterval]], _CInterval]]
 
 def _shared_comparison(
     formula: _Formula, ops: _IntervalOps,
-) -> _SharedComparison | _RadialRank | _PolarProduct | _ContinuousEquality | None:
+) -> _SharedComparison | _RadialRank | _PolarProduct | _ContinuousEquality | _FloorPhases | None:
+    if formula.shared_floor_sites:
+        plan = _floor_phases(formula, ops)
+        if plan is not None:
+            return plan
     if len(formula.alternatives) == 2:
         return _polar_product(formula, ops)
     if len(formula.alternatives) == 3:
