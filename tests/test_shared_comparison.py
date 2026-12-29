@@ -39,6 +39,84 @@ class ComparisonTests(unittest.TestCase):
     def compile(self, source):
         return _shared_comparison(parse_formula(source, optimize_for_rendering=True), self.ops)
 
+    def test_polar_product_admission(self):
+        p = "sin(sqrt((x-2)**2+y**2))*cos(4*atan(y/(x-2)))"
+        q = "sin(sqrt(x**2+(y+3)**2))*cos(4*atan((y+3)/x))"
+        value = f"{p}*{q}"
+        bands = f"{value} in {{[-1/4,0],[1/2,inf]}}"
+        self.assertIsNotNone(self.compile(bands))
+        self.assertIsNotNone(self.compile(value + ">0"))
+        for source in (
+            bands.replace("4*atan", "6*atan"),
+            bands.replace("4*atan", "8*atan", 1),
+            bands.replace("x-2", "x-3", 1),
+            bands.replace("x-2", "x-2.00000000000000001"),
+            bands.replace("**2", "**3", 1),
+            bands.replace("y+3", "y+x"),
+            bands.replace("1/2", "1/x"),
+            bands.replace("1/4", "1/4.00000000000000001"),
+            bands.replace("cos(", "sin(", 1),
+            value + ">=0", value + ">1", value + ">0;x>0",
+            value + ">0 or y=1", value + "*x>0",
+            "*".join([p] * 5) + ">0",
+            f"-1/4<={p};{q}<=0 or 1/2<={p}",
+            f"-1/4<={p};{p}<=0 or 1/2<={q}",
+        ):
+            self.assertIsNone(self.compile(source), source)
+
+    def test_polar_product_numeric_symmetry_preserves_original_holes(self):
+        plan = self.compile("sin(sqrt((x-2)**2+y**2))*cos(4*atan(y/(x-2)))>0")
+        pole, one = self.point(2), self.point(1)
+        self.assertEqual(plan.classify(pole, one), Ternary.ABSENT)
+        self.assertEqual(plan.classify(pole, self.point(0)), Ternary.ABSENT)
+        crossing = self.box(1.99, 2.01)
+        self.assertEqual(plan.classify(crossing, one), Ternary.UNDECIDED)
+        self.assertEqual(plan.classify(crossing, one, pole, one), Ternary.UNDECIDED)
+        for invalid in (self.box(2.01, 2), self.point(3), None):
+            self.assertEqual(plan.classify(crossing, one, invalid, one), Ternary.UNDECIDED)
+        for x in (math.nextafter(2, 1), math.nextafter(2, 3)):
+            self.assertEqual(plan.classify(crossing, one, self.point(x), one), Ternary.PRESENT)
+        self.assertEqual(plan.classify(one, one), Ternary.ABSENT)
+        self.assertEqual(plan.classify(one, self.point(0)), Ternary.PRESENT)
+        self.assertIsNone(plan.classify(self.point(1025), one))
+        self.ops._cooperative_control = Mock(side_effect=[None, InterruptedError])
+        with self.assertRaises(InterruptedError):
+            plan.classify(crossing, one, crossing, one)
+
+    def test_polar_band_contacts_and_adjacent_values(self):
+        p = "sin(sqrt(x**2+y**2))*cos(4*atan(y/x))"
+        soft = self.compile(p + " in {[-1/4,0],[1/2,inf]}")
+        strict = self.compile(p + ">0")
+        x, y = self.point(1), self.point(0)
+        # Supply exact factor ranges to isolate the comparison at ties.
+        for value in (-0.25, 0.0, 0.5):
+            for t in (math.nextafter(value, -1), value, math.nextafter(value, 1)):
+                soft.factor = strict.factor = Mock(return_value=self.point(t))
+                for plan, accepted in ((soft, -0.25 <= t <= 0 or t >= 0.5), (strict, t > 0)):
+                    self.assertEqual(plan.classify(x, y), Ternary.PRESENT if accepted else Ternary.ABSENT)
+        soft.factor = Mock(return_value=self.box(-0.5, 0.75))
+        self.assertEqual(soft.classify(x, y), Ternary.UNDECIDED)
+
+    def test_polar_pixel_needs_inward_ownership(self):
+        for preview, depth, mode in (
+            (False, None, "strict"), (True, 5, "strict"),
+            (True, None, "removable_limits"), (True, None, "strict"),
+        ):
+            renderer = ProgressiveRenderer(
+                "sin(sqrt(x**2+y**2))*cos(4*atan(y/x))>0",
+                bounds=(1, math.nextafter(1, 2), -1, 1), width=4, height=1,
+                library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+                preview=preview, max_subdivision_depth=depth, undefined_point_mode=mode,
+            )
+            self.assertEqual(renderer._shared_comparison is not None,
+                             preview and depth is None and mode == "strict")
+        edges = renderer._x_edges
+        inner = renderer.ops.make(edges[1][1], edges[2][0])
+        self.assertTrue(renderer.ops.is_empty(inner))
+        outer = renderer.ops.make(edges[1][0], edges[2][1])
+        y = renderer.ops.point(0)
+        self.assertEqual(renderer._shared_comparison.classify(outer, y, inner, y), Ternary.UNDECIDED)
+
     @staticmethod
     def ranks(a="x+y", b="y-x", threshold="1"):
         g = "gcd(x,y)"

@@ -14,6 +14,7 @@ from ..formulas.model import _Formula, _expression_cache_key
 from ..intervals.kernel import _CInterval
 from ..intervals.logic import Ternary
 from .pattern import _match
+from .polar_products import _PolarProduct, _polar_product
 from .monotonic import _monotonic_expression_plan, _monotonic_upper_bound
 
 
@@ -54,7 +55,9 @@ type _Step = tuple[int, Callable[[list[_CInterval]], _CInterval]]
 
 def _shared_comparison(
     formula: _Formula, ops: _IntervalOps,
-) -> _SharedComparison | _RadialRank | None:
+) -> _SharedComparison | _RadialRank | _PolarProduct | None:
+    if len(formula.alternatives) == 2:
+        return _polar_product(formula, ops)
     if len(formula.alternatives) == 3:
         return _radial_rank(formula, ops)
     if len(formula.alternatives) != 1 or len(formula.alternatives[0]) != 1:
@@ -66,7 +69,7 @@ def _shared_comparison(
     # Keep the existing product witnesses and factor searches.
     for a, b in ((left, right), (right, left)):
         if _integer(b) == 0 and isinstance(a, ast.BinOp) and isinstance(a.op, ast.Mult):
-            return None
+            return _polar_product(formula, ops)
     return _compile_pair(left, right, ops, require_shared=True)
 
 
