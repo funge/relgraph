@@ -1,6 +1,6 @@
 # Copyright (c) 2026 John Funge
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Bounded value-only programs for repeated terms in strict comparisons."""
+"""Bounded value-only programs for shared terms in comparisons."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ type _Step = tuple[int, Callable[[list[_CInterval]], _CInterval]]
 
 def _shared_comparison(
     formula: _Formula, ops: _IntervalOps,
-) -> _SharedComparison | _RadialRank | _PolarProduct | None:
+) -> _SharedComparison | _RadialRank | _PolarProduct | _ContinuousEquality | None:
     if len(formula.alternatives) == 2:
         return _polar_product(formula, ops)
     if len(formula.alternatives) == 3:
@@ -63,6 +63,16 @@ def _shared_comparison(
     if len(formula.alternatives) != 1 or len(formula.alternatives[0]) != 1:
         return None
     rel = formula.alternatives[0][0]
+    if rel.operator in ("=", "=="):
+        # Preserve identities and the existing absolute-value reductions.
+        if (rel.abs_identity_argument() is not None
+                or _expression_cache_key(rel.left) == _expression_cache_key(rel.right)):
+            return None
+        pair = _compile_pair(
+            rel.left, rel.right, ops, require_shared=not _paired_phases(rel.left, rel.right),
+            equality=True,
+        )
+        return _ContinuousEquality(ops, pair.bounds) if pair is not None else None
     if rel.operator not in (">", "<"):
         return None
     left, right = (rel.left, rel.right) if rel.operator == ">" else (rel.right, rel.left)
@@ -70,11 +80,29 @@ def _shared_comparison(
     for a, b in ((left, right), (right, left)):
         if _integer(b) == 0 and isinstance(a, ast.BinOp) and isinstance(a.op, ast.Mult):
             return _polar_product(formula, ops)
-    return _compile_pair(left, right, ops, require_shared=True)
+    return _compile_pair(left, right, ops, require_shared=not _paired_phases(left, right))
+
+
+def _paired_phases(left: ast.expr, right: ast.expr) -> bool:
+    # Both mixed phases can reuse the two axis programs across boxes
+    # even when they share only a variable within a single evaluation.
+    if not isinstance(left, ast.Call) or not isinstance(right, ast.Call):
+        return False
+    for a, b in ((left, right), (right, left)):
+        terms = {}
+        if (
+            _match(ast.parse("sin(U*cos(V))", mode="eval").body, a, terms)
+            and _match(ast.parse("cos(U*sin(V))", mode="eval").body, b, terms)
+            and all(isinstance(t, ast.Name) for t in terms.values())
+            and {t.id for t in terms.values()} == {"x", "y"}
+        ):
+            return True
+    return False
 
 
 def _compile_pair(
     left: ast.expr, right: ast.expr, ops: _IntervalOps, *, require_shared: bool,
+    equality: bool = False,
 ) -> _SharedComparison | None:
     for count, _ in enumerate(n for root in (left, right) for n in ast.walk(root)):
         if count >= 1024:
@@ -104,6 +132,14 @@ def _compile_pair(
             value = ops.pi_multiple(1, 1)
         elif (integer := _integer(node)) is not None:
             value = ops.point(integer)
+        elif (equality and isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow)
+              and _integer(node.right) == 2):
+            u = visit(node.left)
+            dep = dependencies[u]
+
+            def apply(data):
+                magnitude = ops.abs(data[u])
+                return ops.mul(magnitude, magnitude)
         elif isinstance(node, ast.BinOp) and type(node.op) in binary:
             if isinstance(node.op, ast.Div) and (_integer(node.right) or 0) <= 0:
                 raise _Decline
@@ -122,6 +158,17 @@ def _compile_pair(
 
                 def apply(data):
                     return fn(data[u])
+            elif (
+                equality and name == "sqrt" and len(node.args) == 1
+                and isinstance(node.args[0], ast.Call)
+                and isinstance(node.args[0].func, ast.Name) and node.args[0].func.id == "abs"
+            ):
+                # Total and continuous through zero. No derivative needed.
+                u = visit(node.args[0])
+                dep = dependencies[u]
+
+                def apply(data):
+                    return ops.sqrt(data[u])
             elif name in ("min", "max") and 2 <= len(node.args) <= 28:
                 # The two largest attain the greatest pairwise minimum.
                 # Reverse the order for the least pairwise maximum.
@@ -161,6 +208,8 @@ def _compile_pair(
     try:
         roots = visit(left), visit(right)
     except _Decline:
+        return None
+    if equality and any(dependencies[i] != 3 for i in roots):
         return None
     if (require_shared and not shared) or 1 not in dependencies or 2 not in dependencies:
         return None
@@ -264,6 +313,59 @@ class _SharedComparison:
                         break
                 else:
                     return Ternary.ABSENT
+            return Ternary.UNDECIDED
+        except _Decline:
+            return None
+
+
+class _ContinuousEquality:
+    """Tupper §§4.2.4–6. Only a contained chord can certify a crossing."""
+
+    def __init__(self, ops, bounds):
+        self.ops = ops
+        self.bounds = bounds
+
+        @lru_cache(maxsize=8192)
+        def sign(a, b):
+            left, right = bounds(ops.point(a), ops.point(b))
+            if left.hi < right.lo:
+                return -1
+            if left.lo > right.hi:
+                return 1
+            if left.lo == left.hi == right.lo == right.hi:
+                return 0
+            return None
+
+        self.sign = sign
+
+    def classify(
+        self, x: _CInterval, y: _CInterval,
+        wx: _CInterval | None = None, wy: _CInterval | None = None,
+    ) -> Ternary | None:
+        if not (-1024 <= x.lo <= x.hi <= 1024 and -1024 <= y.lo <= y.hi <= 1024):
+            return None
+        self.ops.cooperate()
+        try:
+            a, b = self.bounds(x, y)
+            if a.hi < b.lo or b.hi < a.lo:
+                return Ternary.ABSENT
+            if not (
+                wx is not None and wy is not None
+                and x.lo <= wx.lo <= wx.hi <= x.hi and y.lo <= wy.lo <= wy.hi <= y.hi
+            ):
+                return Ternary.UNDECIDED
+            # Every operation admitted by the compiler is continuous
+            # on the entire rectangle, including the segment between corners.
+            first = None
+            for u in (wx.lo, wx.hi):
+                for v in (wy.lo, wy.hi):
+                    self.ops.cooperate()
+                    sign = self.sign(u, v)
+                    if sign is None:
+                        continue
+                    if sign == 0 or (first is not None and first != sign):
+                        return Ternary.PRESENT
+                    first = sign
             return Ternary.UNDECIDED
         except _Decline:
             return None

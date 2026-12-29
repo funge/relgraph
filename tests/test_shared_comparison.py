@@ -39,6 +39,70 @@ class ComparisonTests(unittest.TestCase):
     def compile(self, source):
         return _shared_comparison(parse_formula(source, optimize_for_rendering=True), self.ops)
 
+    def test_equalities_require_total_continuous_mixed_operands(self):
+        a = "sqrt(abs(x**2-y))"
+        b = "x**2+y"
+        self.assertIsNotNone(self.compile(f"{a}={b}"))
+        for other in (
+            "sqrt(x**2-y)", "sqrt(abs(x**2-y)+x)", "1/(x**2-y)",
+            "floor(x**2-y)", "ln(abs(x**2-y))", "tan(x**2-y)",
+            "sqrt(abs(x**3-y))", "sqrt(abs(x**2.000000000000001-y))",
+        ):
+            self.assertIsNone(self.compile(f"{other}={b}"), other)
+        for source in (
+            f"{a}={b};x>0", f"{a}={b} or y=x", f"{a}>{b}",
+            f"{a}=x**2", f"{a}={a}", "x+y=abs(x+y)", "x+y=x-y",
+        ):
+            self.assertIsNone(self.compile(source), source)
+
+    def test_contained_chord_or_exact_contact_only(self):
+        plan = self.compile("x+y=x+y+x")
+        span, zero = self.box(-1, 1), self.point(0)
+        self.assertEqual(plan.classify(span, zero), Ternary.UNDECIDED)
+        self.assertEqual(plan.classify(span, zero, span, zero), Ternary.PRESENT)
+        self.assertEqual(plan.classify(span, zero, zero, zero), Ternary.PRESENT)
+        self.assertEqual(plan.classify(self.point(1), zero), Ternary.ABSENT)
+        for inner in (self.box(-2, 1), self.box(1, -1), self.box(0.25, 1)):
+            self.assertEqual(plan.classify(span, zero, inner, zero), Ternary.UNDECIDED)
+        plan.sign = Mock(side_effect=[None, -1, -1, None])
+        self.assertEqual(plan.classify(span, span, span, span), Ternary.UNDECIDED)
+        self.ops._cooperative_control = Mock(side_effect=[None, InterruptedError])
+        with self.assertRaises(InterruptedError):
+            plan.classify(span, span, span, span)
+
+    def test_continuity_through_square_root_cusp(self):
+        plan = self.compile("sqrt(abs(x**2-y))=x**2+y")
+        x, y = self.box(-1, 1), self.point(0)
+        left, right = plan.bounds(x, y)
+        self.assertEqual((left.lo, left.hi, right.lo, right.hi), (0, 1, 0, 1))
+        # An interior zero exists even though both inward endpoints miss.
+        small = self.box(-0.5, 0.5)
+        self.assertEqual(plan.classify(small, y, small, y), Ternary.UNDECIDED)
+        self.assertEqual(plan.classify(small, y, y, y), Ternary.PRESENT)
+        across = self.box(0.5, 1.5)
+        self.assertEqual(plan.classify(across, y, across, y), Ternary.PRESENT)
+        self.assertIsNone(plan.classify(self.point(1025), y))
+
+    def test_paired_phase_comparison_and_ownership(self):
+        a, b = "sin(y*cos(x))", "cos(y*sin(x))"
+        for source in (f"{a}>{b}", f"{b}<{a}"):
+            plan = self.compile(source)
+            self.assertIsNotNone(plan)
+            self.assertEqual(plan.classify(self.point(0), self.point(1)), Ternary.ABSENT)
+        for source in (f"{a}>= {b}", f"{a}>cos(x*sin(y))", f"{a}>cos(y*sin(y))"):
+            self.assertIsNone(self.compile(source))
+        renderer = ProgressiveRenderer(
+            "x+y=x+y+x", bounds=(1, math.nextafter(1, 2), -1, 1),
+            width=4, height=1, max_subdivision_depth=None, preview=True,
+            library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        edges = renderer._x_edges
+        inner = renderer.ops.make(edges[1][1], edges[2][0])
+        self.assertTrue(renderer.ops.is_empty(inner))
+        outer = renderer.ops.make(edges[1][0], edges[2][1])
+        y = renderer.ops.make(-1, 1)
+        self.assertEqual(renderer._shared_comparison.classify(outer, y, inner, y), Ternary.UNDECIDED)
+
     def test_polar_product_admission(self):
         p = "sin(sqrt((x-2)**2+y**2))*cos(4*atan(y/(x-2)))"
         q = "sin(sqrt(x**2+(y+3)**2))*cos(4*atan((y+3)/x))"
