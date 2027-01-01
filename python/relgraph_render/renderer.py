@@ -43,7 +43,7 @@ from relgraph_render._engine.rendering.adaptive_columns import (
     _adaptive_column_eligible,
     _adaptive_column_step,
 )
-from relgraph_render._engine.proofs.sign_union import _sign_union, _union_region_bound
+from relgraph_render._engine.proofs.sign_union import _sign_union, _union_pixel, _union_region_bound
 from relgraph_render._engine.proofs.staggered import _staggered_grid, _grid_region_bound
 from relgraph_render._engine.proofs.wave_regions import _wave_region_bound, _wave_region_plan
 from relgraph_render._engine.proofs.monotonic import _sine_region_bound, _sine_region_plan
@@ -4761,6 +4761,23 @@ class ProgressiveRenderer:
                 proof_y
             )
             can_prove_existence = allow_existence_proof and has_witness
+            if (
+                self._sign_union is not None
+                and profile_source in ("cheap_pixel", "pixel_box")
+                and self.undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
+                and can_prove_existence and not whole_cover_preview
+                and self.max_subdivision_depth is None
+            ):
+                result = _union_pixel(self._sign_union, x, y, proof_x, proof_y, self.ops)
+                if result is not None and (
+                    result != Ternary.UNDECIDED
+                    or cheap_only
+                    or (1 / 65536 < x.hi - x.lo <= 2 and 1 / 65536 < y.hi - y.lo <= 2)
+                ):
+                    state = result
+                    self._record_classification(state)
+                    proof_path = f"sign_union_{state.name.lower()}"
+                    return state
             if self._sector_chords is not None and profile_source in (
                 "region", "region_pixel", "region_probe", "early_region_preflight",
                 "cheap_pixel", "cheap_region_pixel", "pixel_box",

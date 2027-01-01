@@ -7,9 +7,11 @@ import unittest
 from relgraph_render._engine.evaluation.context import _IntervalOps
 from relgraph_render._engine.formulas.model import parse_formula
 from relgraph_render._engine.intervals.core import _bool_is_false, _bool_is_true
+from relgraph_render._engine.intervals.logic import Ternary
 from relgraph_render._engine.proofs.sign_union import (
     _magnitude,
     _sign_union,
+    _union_pixel,
     _union_region_bound,
 )
 
@@ -102,3 +104,61 @@ class SignUnionTests(unittest.TestCase):
         # Across a possible cosine pole, |A| still dominates |B|+|C|.
         r = _union_region_bound(p, ops.make(1.56, 1.58), ops.point(0.25), ops)
         self.assertTrue(_bool_is_false(r))
+
+    def test_signed_crossings_use_one_residual_and_contained_points(self):
+        ops = self.ops
+        p = plan(branches("cos", "cos", "cos"))
+        x, y = ops.make(0.7, 1.6), ops.point(0.8)
+        # The difference crosses before the single cosine pole. The
+        # product argument stays below 1.3 and has no pole.
+        self.assertEqual(_union_pixel(p, x, y, x, y, ops), Ternary.PRESENT)
+        for inner in (ops.empty(), ops.make(0.6, 1), ops.point(0.7)):
+            self.assertEqual(_union_pixel(p, x, y, inner, y, ops), Ternary.UNDECIDED)
+        # The sum and difference have opposite signs at a single
+        # corner. Combining them would invent a crossing.
+        one = ops.point(1)
+        self.assertEqual(_union_pixel(p, x, one, one, one, ops), Ternary.UNDECIDED)
+
+    def test_poles_cannot_stand_in_for_zeros(self):
+        ops = self.ops
+        p = plan(branches("cos", "cos", "cos"))
+        pole, y = ops.make(1.56, 1.58), ops.point(0.25)
+        self.assertEqual(_union_pixel(p, pole, y, pole, y, ops), Ternary.ABSENT)
+        # At y=1 the x and xy denominators vanish together. Clearing
+        # both without checking the original domain would add a root.
+        one = ops.point(1)
+        self.assertEqual(_union_pixel(p, pole, one, pole, one, ops), Ternary.UNDECIDED)
+        wide = ops.make(-math.inf, 2)
+        self.assertIsNone(_union_pixel(p, wide, one, one, one, ops))
+
+    def test_sine_hole_bound_never_supplies_an_endpoint_witness(self):
+        ops = self.ops
+        p = plan(branches("sin", "sin", "sin"))
+        x = ops.make(-0.001, 0.001)
+        r = _magnitude(x, "sin", ops)
+        self.assertEqual(r.lo, 1)
+        self.assertTrue(1 < r.hi < 1.000001)
+        y = ops.make(1.7, 2)
+        self.assertEqual(_union_pixel(p, x, y, x, y, ops), Ternary.UNDECIDED)
+        self.assertEqual(_union_pixel(p, x, x, x, x, ops), Ternary.ABSENT)
+        for sign in (-1, 1):
+            a, b = sorted((sign * 0.5, sign * 1.0))
+            v = _magnitude(ops.make(a, b), "sin", ops)
+            self.assertTrue(1.04 < v.lo < 1.05 and 1.18 < v.hi < 1.19)
+
+    def test_interrupt_before_first_corner_does_not_commit(self):
+        ops = self.ops
+        p = plan(branches("cos", "cos", "cos"))
+        x, y = ops.make(0.7, 1.6), ops.point(0.8)
+        calls = 0
+
+        def stop():
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise InterruptedError
+
+        ops._cooperative_control = stop
+        with self.assertRaises(InterruptedError):
+            _union_pixel(p, x, y, x, y, ops)
+        self.assertEqual(_union_pixel(p, x, y, x, y, ops), Ternary.PRESENT)
