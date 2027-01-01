@@ -2099,6 +2099,20 @@ class ProgressiveRenderer:
             if choice is None:
                 break
             self._foreground_since_regular = 0
+            reflection = self._gcd_ray_reflection
+            if (
+                choice == 1 and reflection is not None
+                and reflection.reflect_x and reflection.reflect_y and not self._active_pixels
+            ):
+                # Charge each representative. Reuse one proof setup across
+                # a small contiguous batch when no fallback job is waiting.
+                count = self._refine_gcd_primitive_ray_raster(
+                    min(16, max_regions - regions, limit - completed)
+                )
+                regions += count
+                completed += count
+                self._interactive_cursor = 2
+                continue
             if choice == 0:
                 self._advance_polygon()
                 actual = True
@@ -2149,7 +2163,23 @@ class ProgressiveRenderer:
             raise ValueError("time_budget_seconds must be non-negative")
 
         if self._render_phase == "preview":
-            return self._refine_preview(max_regions, time_budget_seconds)
+            if self._gcd_primitive_ray_raster_pending and max_work_quanta == 0:
+                return self.snapshot()
+            # A centered ray sweep is its own progressive preview. The
+            # generic pyramid otherwise prepaints scattered empty blocks.
+            if (
+                self._gcd_primitive_ray_raster_pending and not self._preview_classifications
+                and max_regions > 0
+                and time_budget_seconds > 0
+                and self.bounds[0] == -self.bounds[1] and self.bounds[2] == -self.bounds[3]
+                and self.undefined_point_mode == UNDEFINED_POINT_MODE_STRICT
+            ):
+                self.ops.cooperate()
+                self._gcd_ray_plan = _gcd_primitive_ray_plan(self.formula, self.bounds)
+                if self._gcd_ray_plan is not None:
+                    self.request_refinement()
+            if self._render_phase == "preview":
+                return self._refine_preview(max_regions, time_budget_seconds)
         if self._render_phase == "preview_ready":
             if (
                 time_budget_seconds == 0

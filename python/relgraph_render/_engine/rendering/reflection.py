@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from heapq import merge
 
 from .geometry import _Region
 
@@ -37,18 +38,41 @@ class _SignReflection:
         return _RepresentativeTiles(self)
 
 
+def _radial_order(columns: int, rows: int):
+    # Every line already runs from near to far. Merge by squared
+    # distance, keeping only one head per line on the shorter axis.
+    def line(i):
+        for j in range(max(columns, rows)):
+            row, col = (i, j) if rows <= columns else (j, i)
+            yield (2 * i + 1)**2 + (2 * j + 1)**2, row, col
+
+    for _, row, col in merge(*(line(i) for i in range(min(columns, rows)))):
+        yield row, col
+
+
+def _spread_order(columns: int, rows: int):
+    # Retain the interleaved order on partially reflected views.
+    count = columns * rows
+    bits = (count - 1).bit_length()
+    for rank in range(1 << bits):
+        index = int(f"{rank:0{bits}b}"[::-1], 2)
+        if index < count:
+            yield divmod(index, columns)
+
+
 class _RepresentativeTiles:
-    """Stream the same spread order without sorting or storing raster tiles."""
+    """Stream one quadrant outward, or spread work along an unpaired axis."""
 
     def __init__(self, reflection: _SignReflection):
         self._width, self._height = reflection.width, reflection.height
         self._left = self._width // 2 if reflection.reflect_x else 0
         self._bottom = self._height // 2 if reflection.reflect_y else 0
-        self._columns = (self._width - self._left + 15) // 16
-        rows = (self._height - self._bottom + 15) // 16
-        self._count = self._remaining = self._columns * rows
-        self._bits = (self._count - 1).bit_length()
-        self._rank = 0
+        centered = reflection.reflect_x and reflection.reflect_y
+        self._size = size = 4 if centered else 16
+        columns = (self._width - self._left + size - 1) // size
+        rows = (self._height - self._bottom + size - 1) // size
+        self._remaining = columns * rows
+        self._order = (_radial_order if centered else _spread_order)(columns, rows)
 
     def __iter__(self):
         return self
@@ -57,14 +81,8 @@ class _RepresentativeTiles:
         return self._remaining
 
     def __next__(self) -> _Region:
-        while self._remaining:
-            rank = self._rank
-            self._rank += 1
-            index = int(f"{rank:0{self._bits}b}"[::-1], 2)
-            if index >= self._count:
-                continue
-            self._remaining -= 1
-            row, col = divmod(index, self._columns)
-            x, y = self._left + col * 16, self._bottom + row * 16
-            return _Region(x, min(x + 16, self._width), y, min(y + 16, self._height))
-        raise StopIteration
+        row, col = next(self._order)
+        self._remaining -= 1
+        size = self._size
+        x, y = self._left + col * size, self._bottom + row * size
+        return _Region(x, min(x + size, self._width), y, min(y + size, self._height))

@@ -20,9 +20,9 @@ class BoxOps:
 
 
 class RayReflectionTests(unittest.TestCase):
-    def test_stream_preserves_spread_order_and_pending_count(self):
+    def test_one_axis_preserves_spread_order_and_pending_count(self):
         for width, height in ((1, 1), (37, 51), (81, 63), (1024, 1025)):
-            for rx, ry in ((True, False), (False, True), (True, True)):
+            for rx, ry in ((True, False), (False, True)):
                 tiles = _SignReflection(width, height, rx, ry).representative_tiles()
                 xs = range(width // 2 if rx else 0, width, 16)
                 ys = range(height // 2 if ry else 0, height, 16)
@@ -35,6 +35,22 @@ class RayReflectionTests(unittest.TestCase):
                     self.assertEqual((tile.x0, tile.y0), grid[index])
                 self.assertEqual(len(tiles), 0)
                 self.assertIsNone(next(tiles, None))
+
+    def test_centered_stream_increases_radius_and_covers_truncated_edges(self):
+        for width, height in ((2, 2), (81, 63), (37, 91), (256, 256)):
+            tiles = _SignReflection(width, height, True, True).representative_tiles()
+            left, bottom = width // 2, height // 2
+            expected = {(x, y) for x in range(left, width, 4) for y in range(bottom, height, 4)}
+            previous = 0
+            for tile in tiles:
+                expected.remove((tile.x0, tile.y0))
+                self.assertEqual(len(tiles), len(expected))
+                self.assertEqual(tile.x1, min(tile.x0 + 4, width))
+                self.assertEqual(tile.y1, min(tile.y0 + 4, height))
+                radius = (tile.x0 + 2 - left)**2 + (tile.y0 + 2 - bottom)**2
+                self.assertGreaterEqual(radius, previous)
+                previous = radius
+            self.assertFalse(expected)
 
     def test_orbits_partition_odd_rectangular_original_lattice(self):
         x, y = _axis_edges(-10., 10., 35), _axis_edges(-5., 5., 18)
@@ -60,12 +76,27 @@ class RayReflectionTests(unittest.TestCase):
         )
         self.assertEqual(a._refine_gcd_primitive_ray_raster(1), 1)
         self.assertIsNotNone(a._gcd_ray_reflection)
-        self.assertEqual(len(a._gcd_ray_tiles), 1023)
+        self.assertEqual(len(a._gcd_ray_tiles), 128 * 128 - 1)
         self.assertLessEqual(len(a._pending_regions), 2)
         data = a.snapshot().data
         pixels = (512 * 1024 + 512, 512 * 1024 + 511,
                   511 * 1024 + 512, 511 * 1024 + 511)
         self.assertTrue(all(data[i] == r.Ternary.ABSENT for i in pixels))
+
+    @unittest.skipUnless(os.environ.get("RELGRAPH_TEST_LIBRARY"), "requires built native library")
+    def test_centered_preview_uses_original_pixel_budget(self):
+        a = r.ProgressiveRenderer(
+            "gcd(x,y)>1", bounds=(-4., 4., -4., 4.), width=64, height=64,
+            preview=True, library_path=os.environ["RELGRAPH_TEST_LIBRARY"],
+        )
+        total = 0
+        for budget in (0, 1, 3, 5, 16, 27, 32):
+            data = a.refine_budget(
+                max_regions=32, max_boxes=0, max_work_quanta=budget, time_budget_seconds=1.,
+            ).data
+            total += budget
+            self.assertEqual(len(data) - data.count(r.Ternary.UNDECIDED), 4 * total)
+            self.assertEqual(data[0], r.Ternary.UNDECIDED)
 
     def test_boundary_only_and_strict_threshold(self):
         for bounds, direction, perturbed, state in (
