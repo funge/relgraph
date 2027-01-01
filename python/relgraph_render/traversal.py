@@ -1,19 +1,26 @@
 # Copyright (c) 2026 John Funge
 # SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from collections.abc import Iterable
-from typing import Protocol, TypeVar
+from typing import TYPE_CHECKING, Protocol, TypeVar
 import math
 
 
-@dataclass(frozen=True)
+if TYPE_CHECKING:
+    from ._engine.proofs.rewrites import _PhaseCertificate
+
+
+@dataclass(frozen=True, slots=True)
 class _Region:
     x0: int
     x1: int
     y0: int
     y1: int
     depth: int = 0
+    # Optional proof data follows this job through queue reordering. Geometry
+    # alone identifies a region. Siblings share the same immutable certificate.
+    phase_parent: _PhaseCertificate | None = field(default=None, compare=False, repr=False)
 
     @property
     def is_pixel(self) -> bool:
@@ -43,7 +50,9 @@ class RegionJobHost(Protocol):
 _PIXEL_JOB_MAX_DEPTH_LEAD = 8
 
 
-def _split_region(region: _Region, *, dependency: str = "xy") -> list[_Region]:
+def _split_region(
+    region: _Region, *, dependency: str = "xy", phase_parent: _PhaseCertificate | None = None
+) -> list[_Region]:
     x_edges = [region.x0, region.x1]
     y_edges = [region.y0, region.y1]
     if dependency != "y" and region.x1 - region.x0 > 1:
@@ -63,6 +72,7 @@ def _split_region(region: _Region, *, dependency: str = "xy") -> list[_Region]:
                     y0,
                     y1,
                     region.depth + 1,
+                    phase_parent,
                 )
     return [
         regions_by_cell[cell]

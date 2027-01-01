@@ -213,6 +213,10 @@ _GCD_RASTER_PIXEL_QUANTUM = 256
 _PIXEL_JOB_BOX_QUANTUM = 1
 
 
+# Keep sparse certificates only. Larger target sets still take the full path.
+_QUEUED_PHASE_TARGET_LIMIT = 4
+
+
 _MAX_SUBDIVISION_DEPTH = 8
 
 
@@ -620,7 +624,6 @@ class ProgressiveRenderer:
         )
         self._pending_regions = deque([_Region(0, self.width, 0, self.height)])
         self._next_regions: deque[_Region] = deque()
-        self._phase_region_parents: dict[_Region, _PhaseCertificate] = {}
         self._linear_polygon_prepare_failed = False
         self._linear_polygon_batch_regions: list[_Region] | None = None
         self._linear_polygon_batch_position = 0
@@ -670,6 +673,9 @@ class ProgressiveRenderer:
         self._phase_cover: tuple[int, list[tuple[_Box, _PhaseCertificate | None]]] | None = None
         self._phase_cover_parent: tuple[int, _PhaseCertificate] | None = None
         self._phase_cover_spent: set[int] = set()
+        # Root boxes in a column or row have identical read-only endpoints.
+        self._phase_columns: dict[int, tuple[_CInterval, _CInterval]] = {}
+        self._phase_rows: dict[int, tuple[_CInterval, _CInterval]] = {}
         self._exact_pixel_attempted: set[int] = set()
         self._exact_pixel_eligible = _exact_pixel_candidate(self.formula)
         self._joint_point_attempted: set[int] = set()
@@ -3161,7 +3167,7 @@ class ProgressiveRenderer:
     ) -> None:
         phase = self._trig_phase_proof
         phase_attempt = (
-            _PhaseRegionAttempt(self._phase_region_parents.pop(region, None))
+            _PhaseRegionAttempt(region.phase_parent)
             if self._interactive and phase is not None and phase.supports_region_inheritance
             else None
         )
@@ -3192,7 +3198,8 @@ class ProgressiveRenderer:
                 unknown = unknown or Ternary.UNDECIDED in cells
                 if unknown and (known or reuse_cut):
                     children = _split_region(
-                        region, dependency=self._formula_dependency
+                        region, dependency=self._formula_dependency,
+                        phase_parent=self._phase_hint(phase_attempt),
                     )
                     sizes = [
                         (child.x1 - child.x0) * (child.y1 - child.y0)
@@ -3206,7 +3213,6 @@ class ProgressiveRenderer:
                         # A valid covering schedule, not an inferred outcome.
                         # Keep visited-wave/zero-yield behavior and real caches.
                         self._region_subdivisions += 1
-                        self._remember_phase_region_parents(children, phase_attempt)
                         self._next_regions.extend(children)
                         return
                     break
@@ -3277,7 +3283,23 @@ class ProgressiveRenderer:
                 if any(len(alt) > 1 for alt in self.formula.alternatives):
                     if self._try_linear_polygon_region(region, trace_context):
                         return
-                self._activate_pixel_job(region.x0, region.y0)
+                # Only the actual undecided pixel, never its parent, has
+                # already tested this root's inward corners.
+                prior = (
+                    phase_attempt.certificate
+                    if phase_attempt is not None
+                    and self._formula_dependency == "xy"
+                    and not self._record_classification_boxes
+                    and self.max_subdivision_depth is None
+                    else None
+                )
+                self._activate_pixel_job(
+                    region.x0, region.y0,
+                    phase_parent=(
+                        prior if prior is not None
+                        and len(prior.targets) <= _QUEUED_PHASE_TARGET_LIMIT else None
+                    ),
+                )
             else:
                 self._region_wave_resolved_pixels += 1
                 cleared = self._paint(region, state)
@@ -3313,8 +3335,10 @@ class ProgressiveRenderer:
             if not phase_first and self._try_linear_polygon_region(region, trace_context):
                 return
             self._region_subdivisions += 1
-            children = _split_region(region, dependency=self._formula_dependency)
-            self._remember_phase_region_parents(children, phase_attempt)
+            children = _split_region(
+                region, dependency=self._formula_dependency,
+                phase_parent=self._phase_hint(phase_attempt),
+            )
             self._next_regions.extend(children)
         else:
             resolved = (
@@ -3326,20 +3350,16 @@ class ProgressiveRenderer:
             self._region_wave_resolved_pixels += resolved
             self._record_classification_clearance(record_index, cleared)
 
-    def _remember_phase_region_parents(
-        self, children: list[_Region], attempt: _PhaseRegionAttempt | None
-    ) -> None:
+    @staticmethod
+    def _phase_hint(attempt: _PhaseRegionAttempt | None) -> _PhaseCertificate | None:
+        # A sparse parent can eliminate work under restriction (Tupper §4.6).
+        # Keep only short target lists. Never retain the chain of ancestors.
         if attempt is None:
-            return
+            return None
         certificate = attempt.certificate or attempt.parent
-        # This is optional work reduction, not part of traversal ownership.
-        if (
-            certificate is not None
-            and len(certificate.targets) <= 64
-            and len(self._phase_region_parents) + len(children) <= 65_536
-        ):
-            for child in children:
-                self._phase_region_parents[child] = certificate
+        if certificate is None or len(certificate.targets) > _QUEUED_PHASE_TARGET_LIMIT:
+            return None
+        return certificate
 
     def _tile_owner_available(
         self,
@@ -4137,6 +4157,7 @@ class ProgressiveRenderer:
         row: int,
         *,
         owner: _Region | None = None,
+        phase_parent: _PhaseCertificate | None = None,
     ) -> bool:
         index = row * self.width + col
         if (
@@ -4173,10 +4194,15 @@ class ProgressiveRenderer:
             y_interval = witness_y = self.ops.point(witness_y.lo)
         elif self._formula_dependency == "y" and not self.ops.is_empty(witness_x):
             x_interval = witness_x = self.ops.point(witness_x.lo)
+        if phase_parent is not None:
+            # These are the same exact axis brackets used by the region pass.
+            # Keep outward and inward values separate, including empty interiors.
+            x_interval, witness_x = self._phase_columns.setdefault(col, (x_interval, witness_x))
+            y_interval, witness_y = self._phase_rows.setdefault(row, (y_interval, witness_y))
         if owner is not None:
             self._pixel_job_regions[index] = owner
         self._pixel_jobs[index] = [
-            _Box(x_interval, y_interval, 0, witness_x, witness_y)
+            _Box(x_interval, y_interval, 0, witness_x, witness_y, phase_parent)
         ]
         self._pending_pixel_boxes += 1
         self._active_pixels.append(index)
@@ -4243,7 +4269,6 @@ class ProgressiveRenderer:
             or self._pending_regions
             or self._next_regions
             or self._region_probes
-            or index not in self._cheap_pixel_attempted
             or index in self._phase_cover_spent
             or index in self._pixel_job_regions
             or self._data[index] != Ternary.UNDECIDED
@@ -4257,7 +4282,15 @@ class ProgressiveRenderer:
             return False
         cover = self._phase_cover
         parent = self._phase_cover_parent
-        root_certificate = parent[1] if parent is not None and parent[0] == index else None
+        root = pending[0]
+        if index in self._cheap_pixel_attempted:
+            root_certificate = parent[1] if parent is not None and parent[0] == index else None
+        else:
+            # A failed witness only saves the duplicate probe. Each closed
+            # child must still be proved absent for this cover to succeed.
+            root_certificate = root.phase_parent
+            if root_certificate is None or not phase.matches_box(root_certificate, root.x, root.y):
+                return False
         try:
             stack = cover[1] if cover is not None and cover[0] == index else [
                 (child, root_certificate)
@@ -4288,6 +4321,8 @@ class ProgressiveRenderer:
 
         if parent is not None and parent[0] == index:
             self._phase_cover_parent = None
+        # Commit the handoff only after a cooperative probe succeeds.
+        self._cheap_pixel_attempted.add(index)
         stack.pop()
         if children:
             stack.extend((child, restricted) for child in reversed(children))

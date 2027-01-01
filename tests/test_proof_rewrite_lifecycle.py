@@ -5,6 +5,7 @@
 import math
 import os
 import unittest
+from dataclasses import replace
 from decimal import Decimal
 from threading import Event, Thread
 from unittest.mock import patch
@@ -174,6 +175,76 @@ class PhaseLifecycleTests(unittest.TestCase):
                     )
                     full.assert_called_once_with(widened, y)
 
+    def phase_siblings(self, *, limit=None, record=False):
+        # Three columns share one ULP. The middle column has no binary64
+        # witness, but its outer box still touches a phase target.
+        x = math.pi / 2
+        source = " or ".join(f"sin(x+{i})=cos(y)" for i in range(4))
+        r = self.make_session(
+            source, width=3, height=2,
+            bounds=(x, math.nextafter(x, math.inf), -1e-20, 1e-20),
+        )._renderer
+        r.max_subdivision_depth = limit
+        r._record_classification_boxes = record
+        r._region_probes.clear()
+        r._refine_region_inner(r._pending_regions.popleft(), None)
+        siblings = list(r._next_regions)
+        self.assertEqual(len(siblings), 4)
+        parent = siblings[0].phase_parent
+        self.assertIsNotNone(parent)
+        self.assertTrue(all(child.phase_parent is parent for child in siblings))
+        phase = r._trig_phase_proof
+        with patch.object(phase, "_candidate_targets", side_effect=AssertionError):
+            while r._next_regions:
+                r._refine_region_inner(r._next_regions.pop(), None)
+        self.assertEqual(len(r._pixel_jobs), 6)
+        return r
+
+    def test_siblings_share_only_matching_axes_and_restrict_their_own_boxes(self):
+        r = self.phase_siblings()
+        roots = [r._pixel_jobs[i][0] for i in range(6)]
+        for root in roots:
+            self.assertTrue(r._trig_phase_proof.matches_box(root.phase_parent, root.x, root.y))
+        self.assertIs(roots[1].x, roots[4].x)
+        self.assertIs(roots[1].witness_x, roots[4].witness_x)
+        self.assertTrue(r.ops.is_empty(roots[1].witness_x))
+        self.assertFalse(r.ops.is_empty(roots[1].x))
+        self.assertIs(roots[1].y, roots[2].y)
+        self.assertIsNot(roots[1].y, roots[4].y)
+        self.assertIsNot(roots[1].phase_parent, roots[4].phase_parent)
+
+    def test_first_inherited_cover_probe_is_retryable(self):
+        r = self.phase_siblings()
+        owner = r._active_pixels[0]
+        root, = r._pixel_jobs[owner]
+        phase = r._trig_phase_proof
+        before = r._undecided_classifications
+        with patch.object(phase, "restrict_certificate", side_effect=ProgressiveSessionInterrupted):
+            with self.assertRaises(ProgressiveSessionInterrupted):
+                self.advance_cover(r, owner)
+        self.assertNotIn(owner, r._cheap_pixel_attempted)
+        self.assertEqual(before, r._undecided_classifications)
+        self.assertIsNone(r._phase_cover)
+        with patch.object(phase, "restrict_certificate", wraps=phase.restrict_certificate) as probe:
+            self.assertTrue(self.advance_cover(r, owner))
+            self.assertIs(probe.call_args.args[0], root.phase_parent)
+        self.assertIn(owner, r._cheap_pixel_attempted)
+        self.assertEqual(before + 1, r._undecided_classifications)
+        self.assertEqual(r._data[owner], Ternary.UNDECIDED)
+
+    def test_handoff_declines_foreign_proofs_changed_bounds_and_diagnostic_modes(self):
+        r = self.phase_siblings()
+        owner = r._active_pixels[0]
+        root, = r._pixel_jobs[owner]
+        other = self.phase_siblings()
+        for stale in (other._pixel_jobs[owner][0], r._pixel_jobs[(owner + 3) % 6][0]):
+            r._pixel_jobs[owner] = [replace(root, phase_parent=stale.phase_parent)]
+            self.assertFalse(r._advance_phase_cover(owner))
+            self.assertNotIn(owner, r._cheap_pixel_attempted)
+            self.assertIsNone(r._phase_cover)
+        for guarded in (self.phase_siblings(limit=1), self.phase_siblings(record=True)):
+            self.assertTrue(all(job[0].phase_parent is None for job in guarded._pixel_jobs.values()))
+
     def test_phase_rich_mask_retains_alternatives_sharing_roots(self):
         # The first two alternatives have identical phase roots. A survivor
         # must retain both original relations, not just the first root owner.
@@ -207,7 +278,10 @@ class PhaseLifecycleTests(unittest.TestCase):
                 )
 
     def test_unadmitted_partial_formula_does_not_prune_other_alternatives(self):
-        source = "sin(sqrt(x))=cos(y) or sin(x+1)=cos(y) or sin(x+2)=cos(y)"
+        source = (
+            "sin(sqrt(x))=cos(y) or sin(x+1)=cos(y) or "
+            "sin(x+2)=cos(y) or sin(x+3)=cos(y)"
+        )
         r = self.make_session(source)._renderer
         self.assertIsNone(r._trig_phase_proof)
         x, y = r.ops.make(-2, -1), r.ops.make(0.2, 0.3)

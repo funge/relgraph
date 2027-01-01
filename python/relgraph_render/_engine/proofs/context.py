@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from ..evaluation.context import _EvalResult
 from ..intervals.kernel import _CInterval
+
+if TYPE_CHECKING:
+    from .rewrites import _PhaseCertificate
 
 
 @dataclass(frozen=True)
@@ -15,13 +19,14 @@ class _ResidualChart:
     residual: _EvalResult
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Box:
     x: _CInterval
     y: _CInterval
     depth: int
     witness_x: _CInterval | None = None
     witness_y: _CInterval | None = None
+    phase_parent: _PhaseCertificate | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass

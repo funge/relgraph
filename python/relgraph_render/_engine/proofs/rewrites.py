@@ -195,15 +195,17 @@ class _TrigPhaseProof:
     def supports_alternative_pruning(self) -> bool:
         return len(self._alternative_root_masks) >= 3
 
+    def matches_box(self, certificate: _PhaseCertificate, x: _CInterval, y: _CInterval) -> bool:
+        return (
+            certificate.owner is self._certificate_owner
+            and certificate.bounds == (x.lo, x.hi, y.lo, y.hi)
+        )
+
     def active_alternatives(
         self, certificate: _PhaseCertificate | None, x: _CInterval, y: _CInterval
     ) -> int | None:
         """Select original OR branches that could reach a phase target."""
-        if (
-            certificate is None
-            or certificate.owner is not self._certificate_owner
-            or certificate.bounds != (x.lo, x.hi, y.lo, y.hi)
-        ):
+        if certificate is None or not self.matches_box(certificate, x, y):
             return None
         active_roots = 0
         for root, _ in certificate.targets:
@@ -236,10 +238,10 @@ class _TrigPhaseProof:
         if not self._execute(values, self._sparse_steps(roots)):
             return None
         return [
-            (index, target)
-            for index, target in parent.targets
-            if (value := values[self._roots[index][0]]).lo <= target.hi
-            and target.lo <= value.hi
+            pair
+            for pair in parent.targets
+            if (value := values[self._roots[pair[0]][0]]).lo <= pair[1].hi
+            and pair[1].lo <= value.hi
         ]
 
     def prepare_scope(self, x: _CInterval, y: _CInterval) -> _PhaseScope:
