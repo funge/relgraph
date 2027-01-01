@@ -63,7 +63,7 @@ def _shared_comparison(
         if plan is not None:
             return plan
     if len(formula.alternatives) == 2:
-        return _polar_product(formula, ops)
+        return _polar_product(formula, ops) or _guarded_comparison(formula, ops)
     if len(formula.alternatives) == 3:
         return _radial_rank(formula, ops)
     if len(formula.alternatives) != 1 or len(formula.alternatives[0]) != 1:
@@ -91,6 +91,30 @@ def _shared_comparison(
         if _integer(b) == 0 and isinstance(a, ast.BinOp) and isinstance(a.op, ast.Mult):
             return _polar_product(formula, ops)
     return _compile_pair(left, right, ops, require_shared=not _paired_phases(left, right))
+
+
+def _guarded_comparison(formula: _Formula, ops: _IntervalOps) -> _SharedComparison | None:
+    """Compile L > A when G <= 0 and L > B when G > 0."""
+    first, second = formula.alternatives
+    if len(first) != 2 or len(second) != 2:
+        return None
+    if first[1].operator == ">":
+        first, second = second, first
+    (a, low), (b, high) = first, second
+    if not (
+        a.operator == b.operator == ">"
+        and low.operator == "<=" and high.operator == ">"
+        and _integer(low.right) == _integer(high.right) == 0
+        and _expression_cache_key(low.left) == _expression_cache_key(high.left)
+        and _expression_cache_key(a.left) == _expression_cache_key(b.left)
+        and isinstance(a.left, ast.BinOp) and isinstance(a.left.op, ast.Add)
+        and any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                and n.func.id == "cos" for n in ast.walk(a.left))
+    ):
+        return None
+    return _compile_pair(
+        a.left, low.left, ops, require_shared=False, thresholds=(a.right, b.right),
+    )
 
 
 def _cosine_band(left: ast.Call, right: ast.Constant, ops: _IntervalOps) -> _ContinuousEquality | None:
@@ -134,9 +158,10 @@ def _paired_phases(left: ast.expr, right: ast.expr) -> bool:
 
 def _compile_pair(
     left: ast.expr, right: ast.expr, ops: _IntervalOps, *, require_shared: bool,
-    equality: bool = False,
+    equality: bool = False, thresholds: tuple[ast.expr, ast.expr] | None = None,
 ) -> _SharedComparison | None:
-    for count, _ in enumerate(n for root in (left, right) for n in ast.walk(root)):
+    expressions = (left, right, *(thresholds or ()))
+    for count, _ in enumerate(n for root in expressions for n in ast.walk(root)):
         if count >= 1024:
             return None
 
@@ -146,6 +171,13 @@ def _compile_pair(
     groups: list[list[_Step]] = [[], [], [], []]
     binary = {ast.Add: ops.add, ast.Sub: ops.sub, ast.Mult: ops.mul, ast.Div: ops.div}
     unary = {"sin": ops.sin, "cos": ops.cos, "abs": ops.abs}
+    if thresholds is not None:
+        def root(value):
+            if value.lo < 0:
+                raise _Decline
+            return ops.sqrt(value)
+
+        unary.update(sqrt=root, atan=ops.atan)
     shared = False
     powered = trig_extremum = False
 
@@ -167,7 +199,7 @@ def _compile_pair(
             value = ops.point(integer)
         elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
             exponent = _integer(node.right)
-            if exponent not in (2, 3) or (equality and exponent != 2):
+            if exponent != 2 and (exponent != 3 or equality or thresholds is not None):
                 raise _Decline
             powered = True
             u = visit(node.left)
@@ -254,12 +286,12 @@ def _compile_pair(
         return i
 
     try:
-        roots = visit(left), visit(right)
+        roots = tuple(visit(expr) for expr in expressions)
     except _Decline:
         return None
     # Limit the extension to shared trigonometric extrema. Bare
     # polynomial comparisons can benefit from exact tie reductions.
-    if powered and not equality and not (require_shared and trig_extremum):
+    if powered and not equality and thresholds is None and not (require_shared and trig_extremum):
         return None
     if equality and any(dependencies[i] != 3 for i in roots):
         return None
@@ -320,7 +352,17 @@ class _SharedComparison:
             for i, value in axis(2, y.lo, y.hi):
                 data[i] = value
             _run(data, groups[3])
-            return data[roots[0]], data[roots[1]]
+            left, right = data[roots[0]], data[roots[1]]
+            if len(roots) == 4:
+                # Tupper §§4.2.4–5, 4.5. A shared guard chooses the
+                # threshold at each point. Enclose both across a cut.
+                low, high = data[roots[2]], data[roots[3]]
+                if right.hi <= 0:
+                    return left, low
+                if right.lo > 0:
+                    return left, high
+                return left, ops.make(min(low.lo, high.lo), max(low.hi, high.hi))
+            return left, right
 
         self.bounds = bounds
 

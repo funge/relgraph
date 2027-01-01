@@ -551,3 +551,43 @@ class ComparisonTests(unittest.TestCase):
         source = "cos(max(x+y,x-y))+sin(x+y)>" + "((((x^3)^3)^3)^3)^3"
         plan = self.compile(source)
         self.assertIsNone(plan.classify(self.point(1024), self.point(1)))
+
+    def test_complementary_guards_and_strict_ties(self):
+        a = "cos(x)+y>0;x<=0"
+        b = "cos(x)+y>2;x>0"
+        zero = self.point(0)
+        near = self.box(-0.01, 0.01)
+        for source in (a + " or " + b, b + " or " + a):
+            plan = self.compile(source)
+            self.assertIsNotNone(plan)
+            self.assertEqual(plan.classify(zero, zero), Ternary.PRESENT)
+            self.assertEqual(plan.classify(zero, self.point(-1)), Ternary.ABSENT)
+            self.assertEqual(plan.classify(self.point(0.01), zero), Ternary.ABSENT)
+            self.assertEqual(plan.classify(near, zero), Ternary.UNDECIDED)
+            self.assertEqual(plan.classify(near, zero, zero, zero), Ternary.PRESENT)
+            for wx in (self.point(0.01), self.point(-1), self.ops.empty(), None):
+                self.assertEqual(plan.classify(near, zero, wx, zero), Ternary.UNDECIDED)
+
+    def test_guarded_program_requires_exact_partition_and_common_value(self):
+        a = "cos(x)+y>0;x<=0"
+        b = "cos(x)+y>2;x>0"
+        for other in (
+            "cos(x)+y>2;y>0", "cos(x)+y>2;x>=0", "cos(x)+y>2;x>1",
+            "cos(y)+x>2;x>0", "cos(x)+y>=2;x>0", "cos(x)+y>1/x;x>0",
+            "cos(x)+y>y^3;x>0", "cos(x)+y>y^2.00000000000000001;x>0",
+            b + ";y<1", b + " or x=1",
+        ):
+            self.assertIsNone(self.compile(a + " or " + other), other)
+
+    def test_guarded_thresholds_share_values_and_decline_invalid_roots(self):
+        source = "cos(x)+y>sqrt(y);x<=0 or cos(x)+y>atan(x)^2;x>0"
+        self.ops.cos = Mock(wraps=self.ops.cos)
+        plan = self.compile(source)
+        x, zero = self.box(-1, 1), self.point(0)
+        self.assertEqual(plan.classify(zero, zero), Ternary.PRESENT)
+        self.ops.cos.assert_called_once()
+        self.assertIsNone(plan.classify(x, self.box(-1, 1)))
+        self.assertIsNone(plan.classify(zero, self.point(-1)))
+        self.ops._cooperative_control = Mock(side_effect=InterruptedError)
+        with self.assertRaises(InterruptedError):
+            plan.classify(x, zero)
