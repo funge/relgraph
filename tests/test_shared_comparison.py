@@ -504,3 +504,50 @@ class ComparisonTests(unittest.TestCase):
             profile_source="region_pixel",
         )
         self.assertEqual(state, Ternary.UNDECIDED)
+
+    def test_shared_extremum_power_scope(self):
+        base = "cos(max(x+y,x-y))+sin(x+y)"
+        for n in ("2", "3"):
+            self.assertIsNotNone(self.compile(f"{base}>x^{n}"))
+            self.assertIsNotNone(self.compile(f"y^{n}<{base}"))
+        for n in ("0", "4", "(-1)", "(1/2)", "2.00000000000000001", "3.0", "y"):
+            self.assertIsNone(self.compile(f"{base}>x^{n}"), n)
+        for source in (
+            f"{base}>(1/x)^2", f"{base}>sqrt(y)^3", f"{base}>x^3;x>0",
+            f"{base}>=x^3", f"{base}>x^2 or y=1", f"{base}=(x+y)^3",
+            "max(x,y)>x^2", "sin(x+y)+cos(x+y)>y^3",
+            "max(x^2,y^2)>x^2", "max((x+y)^3,(x+y)^2)>(x+y)^3",
+            "sin(min(x,y))>x^2",
+        ):
+            self.assertIsNone(self.compile(source), source)
+
+    def test_signed_powers_and_reuse(self):
+        self.ops.add = Mock(wraps=self.ops.add)
+        x, y = self.box(-3, 1), self.point(1)
+        for n, lo, hi in ((2, 0, 4), (3, -8, 8)):
+            plan = self.compile(f"sin(min(x+y,x-y))>(x+y)^{n}")
+            self.ops.add.reset_mock()
+            _, right = plan.bounds(x, y)
+            self.ops.add.assert_called_once()
+            self.assertEqual((right.lo, right.hi), (lo, hi))
+            for k in (-3, -1, 0, 1, 2):
+                _, b = plan.bounds(self.point(k), self.point(0))
+                self.assertEqual((b.lo, b.hi), (k**n, k**n))
+
+    def test_powered_extrema_need_a_contained_strict_witness(self):
+        plan = self.compile("cos(min(x+y,0))<(x+y)^3")
+        one, zero = self.point(1), self.point(0)
+        edge = math.nextafter(1, 2)
+        x = self.box(1, edge)
+        self.assertEqual(plan.classify(one, zero), Ternary.ABSENT)
+        self.assertEqual(plan.classify(x, zero, x, zero), Ternary.PRESENT)
+        for inner in (one, self.box(edge, 1), self.point(2), None):
+            self.assertEqual(plan.classify(x, zero, inner, zero), Ternary.UNDECIDED)
+        self.ops._cooperative_control = Mock(side_effect=[None, InterruptedError])
+        with self.assertRaises(InterruptedError):
+            plan.classify(x, zero, x, zero)
+
+    def test_powered_extrema_decline_overflow(self):
+        source = "cos(max(x+y,x-y))+sin(x+y)>" + "((((x^3)^3)^3)^3)^3"
+        plan = self.compile(source)
+        self.assertIsNone(plan.classify(self.point(1024), self.point(1)))

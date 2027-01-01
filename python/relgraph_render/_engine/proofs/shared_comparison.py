@@ -147,9 +147,10 @@ def _compile_pair(
     binary = {ast.Add: ops.add, ast.Sub: ops.sub, ast.Mult: ops.mul, ast.Div: ops.div}
     unary = {"sin": ops.sin, "cos": ops.cos, "abs": ops.abs}
     shared = False
+    powered = trig_extremum = False
 
     def visit(node: ast.expr) -> int:
-        nonlocal shared
+        nonlocal shared, powered, trig_extremum
         key = _expression_cache_key(node)
         if key in slots:
             i = slots[key]
@@ -164,14 +165,23 @@ def _compile_pair(
             value = ops.pi_multiple(1, 1)
         elif (integer := _integer(node)) is not None:
             value = ops.point(integer)
-        elif (equality and isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow)
-              and _integer(node.right) == 2):
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+            exponent = _integer(node.right)
+            if exponent not in (2, 3) or (equality and exponent != 2):
+                raise _Decline
+            powered = True
             u = visit(node.left)
             dep = dependencies[u]
 
             def apply(data):
+                # Square the magnitude before restoring the signed factor.
+                # The same outward products cover either sign and zero.
                 magnitude = ops.abs(data[u])
-                return ops.mul(magnitude, magnitude)
+                square = ops.mul(magnitude, magnitude)
+                if exponent == 2:
+                    return square
+                _finite(square)
+                return ops.mul(square, data[u])
         elif isinstance(node, ast.BinOp) and type(node.op) in binary:
             if isinstance(node.op, ast.Div) and (_integer(node.right) or 0) <= 0:
                 raise _Decline
@@ -187,6 +197,12 @@ def _compile_pair(
                 u = visit(node.args[0])
                 dep = dependencies[u]
                 fn = unary[name]
+                arg = node.args[0]
+                if (
+                    name in ("sin", "cos") and isinstance(arg, ast.Call)
+                    and isinstance(arg.func, ast.Name) and arg.func.id in ("min", "max")
+                ):
+                    trig_extremum = True
 
                 def apply(data):
                     return fn(data[u])
@@ -240,6 +256,10 @@ def _compile_pair(
     try:
         roots = visit(left), visit(right)
     except _Decline:
+        return None
+    # Limit the extension to shared trigonometric extrema. Bare
+    # polynomial comparisons can benefit from exact tie reductions.
+    if powered and not equality and not (require_shared and trig_extremum):
         return None
     if equality and any(dependencies[i] != 3 for i in roots):
         return None
