@@ -1,6 +1,6 @@
 # Copyright (c) 2026 John Funge
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Directed covers and contained witnesses for a positive remainder threshold."""
+"""Directed covers and contained witnesses for positive remainder relations."""
 
 from __future__ import annotations
 
@@ -57,11 +57,13 @@ def _operand(node: ast.expr) -> tuple[str, str] | None:
     return None
 
 
-def _remainder_waves(formula: _Formula, ops: _IntervalOps) -> _RemainderWaves | None:
+def _remainder_waves(formula: _Formula, ops: _IntervalOps) -> _RemainderWaves | _CrossedRemainders | None:
     if len(formula.alternatives) != 1 or len(formula.alternatives[0]) != 1:
         return None
     rel = formula.alternatives[0][0]
     lhs, rhs = rel.left, rel.right
+    if rel.operator == "=":
+        return _crossed(lhs, rhs, ops)
     if not (
         rel.operator == "<"
         and isinstance(lhs, ast.BinOp) and isinstance(lhs.op, ast.Mult)
@@ -149,3 +151,151 @@ class _RemainderWaves:
             if self._cover(u, v) == Ternary.PRESENT:
                 return Ternary.PRESENT
         return Ternary.UNDECIDED
+
+
+def _crossed(lhs: ast.expr, rhs: ast.expr, ops: _IntervalOps) -> _CrossedRemainders | None:
+    left, right = _call_arguments(lhs, "mod", 2), _call_arguments(rhs, "mod", 2)
+    if not left or not right:
+        return None
+    names, axes = [], []
+    for term in (*left, *right):
+        wave = _trig(term)
+        if wave is None or not isinstance(wave[1], ast.Name):
+            return None
+        names.append(wave[0])
+        axes.append(wave[1].id)
+    # Matching waves can agree on open patches with no sign change.
+    # Leave those to the ordinary evaluator.
+    if names[0] == names[1] or names[:2] != names[2:] or "".join(axes) not in ("xyyx", "yxxy"):
+        return None
+    return _CrossedRemainders(ops, names[0], names[1])
+
+
+class _CrossedRemainders:
+    def __init__(self, ops: _IntervalOps, dividend: str, divisor: str) -> None:
+        self.ops = ops
+        self.sine = dividend == "sin"
+        trig = {"sin": ops.sin, "cos": ops.cos}
+
+        @lru_cache(maxsize=4096)
+        def axis(lo: float, hi: float) -> tuple[_CInterval, _CInterval]:
+            t = ops.make(lo, hi)
+            return trig[dividend](t), ops.abs(trig[divisor](t))
+
+        self.axis = axis
+
+    def _raw(self, a: _CInterval, q: int, d: _CInterval) -> _CInterval:
+        if q == 0:
+            return a
+        if q == 1:
+            return self.ops.sub(a, d)
+        if q == -1:
+            return self.ops.add(a, d)
+        return self.ops.sub(a, self.ops.mul(self.ops.point(q), d))
+
+    def _sections(self, a: _CInterval, d: _CInterval) -> list[tuple[int | None, _CInterval]]:
+        # Tupper §§3.2.16, 3.2.18–19. Keep raw ranges for the root guard.
+        if d.hi == 0:
+            return []
+        ops = self.ops
+        if d.lo > 0:
+            ratio = ops.div(a, d)
+            if -(2**52) <= ratio.lo <= ratio.hi <= 2**52:
+                first, last = math.floor(ratio.lo), math.floor(ratio.hi)
+                if last - first <= 2:
+                    return [
+                        (q, self._raw(a, q, d))
+                        for q in range(first, last + 1)
+                    ]
+        return [(None, ops.make(0, d.hi))]
+
+    def _identity(self, x: _CInterval, y: _CInterval) -> bool:
+        if x.lo == x.hi or y.lo == y.hi:
+            return False
+        ops = self.ops
+        for add in (False, True):
+            # A nontrivial segment survives removal of isolated poles.
+            # Equal waves agree modulo equal periods. At odd quarter
+            # turns complementary waves give two exact zero remainders.
+            # Floating arithmetic only proposes an identity to verify.
+            start = x.lo + y.lo if add else x.lo - y.hi
+            end = x.hi + y.hi if add else x.hi - y.lo
+            k = round((start + end) / math.pi)
+            if not start < k * (math.pi / 2) < end:
+                continue
+            combine = ops.add if add else ops.sub
+            low = combine(ops.point(x.lo), ops.point(y.lo if add else y.hi)).hi
+            high = combine(ops.point(x.hi), ops.point(y.hi if add else y.lo)).lo
+            if k % 2 == 0 and k % 4 != (2 if self.sine and add else 0):
+                continue
+            phase = ops.pi_multiple(k, 2)
+            if low < phase.lo and phase.hi < high:
+                return True
+        return False
+
+    def _off_lattice(self, x: _CInterval, y: _CInterval) -> bool:
+        # For unit floors the rearranged equation compares two waves
+        # sin(t) ± cos(t) (or cos(t) ± sin(t)). Their amplitudes agree
+        # and phases are ±π/4, so x+y or x-y must be a multiple of π/2.
+        ops = self.ops
+        step = ops.pi_multiple(1, 2)
+        for projection in (ops.add(x, y), ops.sub(x, y)):
+            turns = ops.div(projection, step)
+            if math.ceil(turns.lo) <= math.floor(turns.hi):
+                return False
+        return True
+
+    def _crosses(self, x: _CInterval, y: _CInterval, q: int, p: int) -> bool:
+        # Tupper §4.2.6. Test the same continuous difference at every
+        # corner, never the sign of the discontinuous remainder itself.
+        positive = negative = False
+        for i in (x.lo, x.hi):
+            a, e = self.axis(i, i)
+            for j in (y.lo, y.hi):
+                b, d = self.axis(j, j)
+                left = self._raw(a, q, d)
+                right = self._raw(b, p, e)
+                positive |= left.lo > right.hi
+                negative |= left.hi < right.lo
+                if positive and negative:
+                    return True
+        return False
+
+    def classify(
+        self, x: _CInterval, y: _CInterval,
+        wx: _CInterval | None = None, wy: _CInterval | None = None,
+    ) -> Ternary | None:
+        if not (-1024 <= x.lo <= x.hi <= 1024 and -1024 <= y.lo <= y.hi <= 1024):
+            return None
+        self.ops.cooperate()
+        a, e = self.axis(x.lo, x.hi)
+        b, d = self.axis(y.lo, y.hi)
+        left, right = self._sections(a, d), self._sections(b, e)
+        possible = False
+        for q, r in left:
+            for p, s in right:
+                lo, hi = max(r.lo, s.lo), min(r.hi, s.hi)
+                if max(0, lo) > min(d.hi, e.hi, hi):
+                    continue
+                if (
+                    q in (-1, 1) and p in (-1, 1)
+                    and self._off_lattice(x, y)
+                ):
+                    continue
+                if wx is None or wy is None or not (
+                    x.lo <= wx.lo <= wx.hi <= x.hi and y.lo <= wy.lo <= wy.hi <= y.hi
+                ):
+                    return Ternary.UNDECIDED
+                if not possible and self._identity(wx, wy):
+                    return Ternary.PRESENT
+                possible = True
+                # At a zero the common raw value must be in both sections.
+                # If it is in [0,min(d,e)), both floors are certified there,
+                # even if other points on the chord use different floors.
+                if (
+                    q is not None and p is not None
+                    and (len(left) == len(right) == 1 or (lo >= 0 and hi < min(d.lo, e.lo)))
+                    and self._crosses(wx, wy, q, p)
+                ):
+                    return Ternary.PRESENT
+        return Ternary.UNDECIDED if possible else Ternary.ABSENT

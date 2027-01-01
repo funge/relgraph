@@ -57,7 +57,7 @@ from relgraph_render._engine.proofs.polar_remainder import _polar_remainder
 from relgraph_render._engine.proofs.radial_levels import _radial_levels
 from relgraph_render._engine.proofs.radial_comparisons import _radial_comparison
 from relgraph_render._engine.proofs.sector_chords import _sector_chords
-from relgraph_render._engine.proofs.remainder_waves import _remainder_waves
+from relgraph_render._engine.proofs.remainder_waves import _CrossedRemainders, _remainder_waves
 from relgraph_render._engine.proofs.projected_sum import (
     _ProjectedSum,
     _projected_sum_directions,
@@ -4808,6 +4808,10 @@ class ProgressiveRenderer:
                 if result == Ternary.PRESENT and not has_witness:
                     result = Ternary.UNDECIDED
                 min_width = 1 / 512 if self._projected_sum is not None else 1 / 65536
+                if isinstance(plan, _CrossedRemainders):
+                    # Near small periods the cheap quotient ranges may
+                    # still span many integers. Split before rich search.
+                    min_width = 2**-28
                 if result is not None and (
                     result != Ternary.UNDECIDED
                     or profile_source != "pixel_box"

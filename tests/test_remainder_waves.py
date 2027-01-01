@@ -109,3 +109,74 @@ class RemainderWaveTests(unittest.TestCase):
             self.addCleanup(session.close)
             session.request_refinement()
             self.assertEqual(session._renderer._remainder_waves is not None, expected)
+
+    def test_crossed_admission(self):
+        source = "mod(cos(x),sin(y))=mod(cos(y),sin(x))"
+        for text in (
+            source.replace("cos", "sin"),
+            source.replace("sin", "cos"),
+            source.replace("cos(x)", "cos(y)"),
+            source.replace("sin(x)", "cos(x)"),
+            source.replace("sin(y)", "sin(2*y)"),
+            source.replace("mod", "fmod"),
+            source.replace("=", "<="),
+            source + "; x>1", source + " or x=y",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(self.compile(text))
+        plan = self.compile(source)
+        self.assertIsNotNone(plan)
+        self.assertIsNot(plan.axis, self.compile(source).axis)
+        self.assertEqual(plan.axis.cache_info().maxsize, 4096)
+
+    def test_crossed_sections_and_poles(self):
+        plan = self.compile("mod(cos(x),sin(y))=mod(cos(y),sin(x))")
+        point, box = self.ops.point, self.ops.make
+        one, zero = point(1), point(0)
+        for n in (-2, -1, 0, 1, 2):
+            cells = plan._sections(box(math.nextafter(n, -math.inf), n), one)
+            self.assertIn(n, [q for q, _ in cells])
+            self.assertIn(n - 1, [q for q, _ in cells])
+        for d in (box(0, 1), point(2**-60), box(0.01, 1)):
+            [(q, r)] = plan._sections(one, d)
+            self.assertIsNone(q)
+            self.assertEqual((r.lo, r.hi), (0, d.hi))
+        self.assertEqual(plan.classify(zero, one, zero, one), Ternary.ABSENT)
+        near = box(-0.01, 0.01)
+        self.assertEqual(plan.classify(near, near, near, near), Ternary.PRESENT)
+        self.assertEqual(plan.classify(near, near, zero, zero), Ternary.UNDECIDED)
+        self.assertIsNone(plan.classify(point(1025), one))
+
+    def test_crossed_jump_is_not_a_continuous_crossing(self):
+        plan = self.compile("mod(sin(y),cos(x))=mod(sin(x),cos(y))")
+        # One residue jumps from near cos(y) to zero. The other stays
+        # near sin(y), strictly between the two separate ranges.
+        x, y = self.ops.make(-0.001, 0.001), self.ops.point(0.4)
+        self.assertEqual(plan.classify(x, y, x, y), Ternary.ABSENT)
+        t = self.ops.make(0.8, 0.82)
+        self.assertTrue(plan._off_lattice(t, self.ops.make(0.83, 0.84)))
+        self.assertFalse(plan._off_lattice(t, t))
+
+    def test_crossed_inward_ownership_and_cuts(self):
+        box = self.ops.make
+        plan = self.compile("mod(cos(x),sin(y))=mod(cos(y),sin(x))")
+        x, y = box(0.3, 0.4), box(1.2, 1.3)
+        self.assertEqual(plan.classify(x, y), Ternary.UNDECIDED)
+        self.assertEqual(plan.classify(x, y, x, y), Ternary.PRESENT)
+        for wx in (box(0.2, 0.4), self.ops.empty(), self.ops.point(0.3)):
+            self.assertNotEqual(plan.classify(x, y, wx, y), Ternary.PRESENT)
+        a = self.ops.point(math.pi / 2)
+        self.assertFalse(plan._identity(a, a))
+
+    def test_crossed_smooth_chord_and_cooperation(self):
+        plan = self.compile("mod(cos(x),sin(y))=mod(cos(y),sin(x))")
+        x, y = self.ops.make(1.1, 1.2), self.ops.point(1.15)
+        self.assertFalse(plan._identity(x, y))
+        self.assertEqual(plan.classify(x, y, x, y), Ternary.PRESENT)
+
+        def interrupt():
+            raise InterruptedError
+
+        self.ops._cooperative_control = interrupt
+        with self.assertRaises(InterruptedError):
+            plan.classify(x, y, x, y)
