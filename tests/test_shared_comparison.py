@@ -591,3 +591,43 @@ class ComparisonTests(unittest.TestCase):
         self.ops._cooperative_control = Mock(side_effect=InterruptedError)
         with self.assertRaises(InterruptedError):
             plan.classify(x, zero)
+
+    def test_separate_oscillations_need_a_contained_witness(self):
+        zero = self.point(0)
+        x = self.box(-0.25, 0.25)
+        for rhs in ("max(sin(x^2),sin(y))", "max(sin(y),sin(x^2))"):
+            plan = self.compile("sin(x+y)<" + rhs)
+            self.assertIsNotNone(plan)
+            self.assertEqual(plan.classify(zero, zero), Ternary.ABSENT)
+            self.assertEqual(plan.classify(x, zero), Ternary.UNDECIDED)
+            self.assertEqual(plan.classify(x, zero, x, zero), Ternary.PRESENT)
+            for wx in (self.point(0.25), self.point(-1), self.ops.empty(), None):
+                self.assertEqual(plan.classify(x, zero, wx, zero), Ternary.UNDECIDED)
+
+    def test_separate_oscillations_reuse_axes_and_preserve_real_roots(self):
+        self.ops.sin = Mock(wraps=self.ops.sin)
+        plan = self.compile("cbrt(2.5*(x+y)*cos(x+y))>2*(sin(x)+sin(y))")
+        zero = self.point(0)
+        self.assertEqual(plan.classify(zero, zero), Ternary.ABSENT)
+        self.assertEqual(plan.classify(zero, self.point(0.125)), Ternary.PRESENT)
+        self.assertEqual(plan.classify(zero, self.point(-0.125)), Ternary.ABSENT)
+        self.assertEqual(self.ops.sin.call_count, 4)
+        self.assertEqual(plan.classify(zero, self.box(-1, 1)), Ternary.UNDECIDED)
+        root = self.compile("sin(sqrt(x+y))>sin(x)+sin(y)")
+        self.assertIsNone(root.classify(zero, self.box(-1, 1)))
+        self.assertIsNone(root.classify(zero, self.point(-1)))
+        self.ops._cooperative_control = Mock(side_effect=InterruptedError)
+        with self.assertRaises(InterruptedError):
+            plan.classify(zero, zero)
+
+    def test_separate_oscillations_require_original_grammar(self):
+        for source in (
+            "x+y>sin(x)+sin(y)", "x+y<max(sin(x),sin(y))",
+            "cbrt(x+y)>sin(y)+sin(x)", "cos(x)+y>sin(x)+sin(y+1)",
+            "sin(x+y)<max(cos(x^3),sin(y))", "sin(x+y)<max(cos(x^2.00000000000000001),sin(y))",
+            "sin(x+y)>cos(x^2)+sin(y)", "sin(x+y)>sin(x)+sin(x+1)",
+            "sin(x+y)>sin(1/x)+sin(y)", "sin(x+y)>=sin(x)+sin(y)",
+            "sin(x+y)<max(cos(x),sin(y));x>0", "sin(x+y)<max(cos(x),sin(y)) or y>0",
+            "cbrt(2.50000000000000001*(x+y)*cos(x+y))>sin(x)+sin(y)",
+        ):
+            self.assertIsNone(self.compile(source), source)

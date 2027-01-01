@@ -16,6 +16,7 @@ from ..intervals.kernel import _CInterval
 from ..intervals.logic import Ternary
 from .floor_phases import _FloorPhases, _floor_phases
 from .pattern import _match
+from .separable_inequality import _separable_inequality
 from .polar_products import _PolarProduct, _polar_product
 from .monotonic import _monotonic_expression_plan, _monotonic_upper_bound
 
@@ -90,7 +91,28 @@ def _shared_comparison(
     for a, b in ((left, right), (right, left)):
         if _integer(b) == 0 and isinstance(a, ast.BinOp) and isinstance(a.op, ast.Mult):
             return _polar_product(formula, ops)
-    return _compile_pair(left, right, ops, require_shared=not _paired_phases(left, right))
+    pair = _compile_pair(left, right, ops, require_shared=not _paired_phases(left, right))
+    if pair is not None:
+        return pair
+    # Tupper §4.5. The sparse pass can leave many mixed pixels.
+    # Reuse each axis oscillation during ordinary refinement too.
+    axes = _separable_inequality(rel.left, rel.right, rel.operator, ops)
+    if axes is None:
+        return None
+
+    def oscillation(term: ast.AST) -> bool:
+        return (
+            isinstance(term, ast.Call) and isinstance(term.func, ast.Name)
+            and term.func.id in ("sin", "cos")
+        )
+
+    # Keep linear cancellation proofs for simpler coupled expressions.
+    if not (oscillation(axes.column) and oscillation(axes.row) and any(
+        oscillation(term) and ops.expression_dependency(term) == "xy"
+        for term in ast.walk(axes.coupled)
+    )):
+        return None
+    return _compile_pair(left, right, ops, require_shared=False, separable=True)
 
 
 def _guarded_comparison(formula: _Formula, ops: _IntervalOps) -> _SharedComparison | None:
@@ -158,7 +180,8 @@ def _paired_phases(left: ast.expr, right: ast.expr) -> bool:
 
 def _compile_pair(
     left: ast.expr, right: ast.expr, ops: _IntervalOps, *, require_shared: bool,
-    equality: bool = False, thresholds: tuple[ast.expr, ast.expr] | None = None,
+    equality: bool = False, separable: bool = False,
+    thresholds: tuple[ast.expr, ast.expr] | None = None,
 ) -> _SharedComparison | None:
     expressions = (left, right, *(thresholds or ()))
     for count, _ in enumerate(n for root in expressions for n in ast.walk(root)):
@@ -171,13 +194,17 @@ def _compile_pair(
     groups: list[list[_Step]] = [[], [], [], []]
     binary = {ast.Add: ops.add, ast.Sub: ops.sub, ast.Mult: ops.mul, ast.Div: ops.div}
     unary = {"sin": ops.sin, "cos": ops.cos, "abs": ops.abs}
-    if thresholds is not None:
+    if thresholds is not None or separable:
         def root(value):
             if value.lo < 0:
                 raise _Decline
             return ops.sqrt(value)
 
-        unary.update(sqrt=root, atan=ops.atan)
+        unary["sqrt"] = root
+        if separable:
+            unary["cbrt"] = ops.cbrt
+        else:
+            unary["atan"] = ops.atan
     shared = False
     powered = trig_extremum = False
 
@@ -197,6 +224,10 @@ def _compile_pair(
             value = ops.pi_multiple(1, 1)
         elif (integer := _integer(node)) is not None:
             value = ops.point(integer)
+        elif separable and isinstance(node, ast.Constant) and type(node.value) is float:
+            if _exact_decimal_fraction(node) != node.value:
+                raise _Decline
+            value = ops.point(node.value)
         elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
             exponent = _integer(node.right)
             if exponent != 2 and (exponent != 3 or equality or thresholds is not None):
@@ -289,9 +320,11 @@ def _compile_pair(
         roots = tuple(visit(expr) for expr in expressions)
     except _Decline:
         return None
-    # Limit the extension to shared trigonometric extrema. Bare
-    # polynomial comparisons can benefit from exact tie reductions.
-    if powered and not equality and thresholds is None and not (require_shared and trig_extremum):
+    # The separable recognizer permits squares only on the maximum path.
+    # Preserve exact tie reductions on bare polynomial comparisons.
+    if powered and not (
+        equality or separable or thresholds is not None or (require_shared and trig_extremum)
+    ):
         return None
     if equality and any(dependencies[i] != 3 for i in roots):
         return None
