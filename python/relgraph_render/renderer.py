@@ -52,7 +52,7 @@ from relgraph_render._engine.proofs.separable_inequality import (
     _separable_batches,
     _separable_inequality,
 )
-from relgraph_render._engine.proofs.shared_comparison import _shared_comparison
+from relgraph_render._engine.proofs.shared_comparison import _ContinuousEquality, _shared_comparison
 from relgraph_render._engine.proofs.polar_remainder import _polar_remainder
 from relgraph_render._engine.proofs.radial_levels import _radial_levels
 from relgraph_render._engine.proofs.radial_comparisons import _radial_comparison
@@ -4838,6 +4838,10 @@ class ProgressiveRenderer:
                 if result == Ternary.PRESENT and not has_witness:
                     result = Ternary.UNDECIDED
                 min_width = 1 / 512 if self._projected_sum is not None else 1 / 65536
+                if isinstance(plan, _ContinuousEquality) and plan.exclusion is not None:
+                    # Near a cancelling diagonal, let the derivative sign
+                    # stabilize on a smaller box before rich refinement.
+                    min_width = 2**-26
                 if isinstance(plan, _CrossedRemainders):
                     # Near small periods the cheap quotient ranges may
                     # still span many integers. Split before rich search.

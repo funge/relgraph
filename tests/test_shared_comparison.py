@@ -631,3 +631,80 @@ class ComparisonTests(unittest.TestCase):
             "cbrt(2.50000000000000001*(x+y)*cos(x+y))>sin(x)+sin(y)",
         ):
             self.assertIsNone(self.compile(source), source)
+
+    def test_independent_trig_slots_share_across_boxes(self):
+        self.ops.sin = Mock(wraps=self.ops.sin)
+        self.ops.cos = Mock(wraps=self.ops.cos)
+        plan = self.compile("sin(x)+cos(y)=cos(x)+sin(y)")
+        zero, positive = self.point(0), self.point(0.25)
+        self.assertIsInstance(plan, _ContinuousEquality)
+        self.assertEqual(plan.classify(positive, zero), Ternary.ABSENT)
+        self.assertEqual(plan.classify(positive, self.point(-0.25)), Ternary.ABSENT)
+        self.assertEqual(self.ops.sin.call_count, 3)
+        self.assertEqual(self.ops.cos.call_count, 3)
+        self.assertEqual(plan.classify(zero, zero, zero, zero), Ternary.PRESENT)
+
+    def test_crossed_trig_chord_preserves_absolute_values_and_ownership(self):
+        a, b = "abs(sin(x)+cos(y))", "cos(x)+sin(y)"
+        span, zero = self.box(-0.25, 0.25), self.point(0)
+        for source in (f"{a}={b}", f"{b}={a}", f"{a}=abs({b})"):
+            plan = self.compile(source)
+            self.assertEqual(plan.classify(span, zero), Ternary.UNDECIDED)
+            self.assertEqual(plan.classify(span, zero, span, zero), Ternary.PRESENT)
+            for inner in (self.ops.empty(), self.box(-1, 1), self.box(0.125, 0.25)):
+                self.assertEqual(plan.classify(span, zero, inner, zero), Ternary.UNDECIDED)
+        signed = self.compile(f"{a}=sin(y)-cos(x)")
+        self.assertEqual(signed.classify(span, zero, span, zero), Ternary.ABSENT)
+        self.ops._cooperative_control = Mock(side_effect=[None, InterruptedError])
+        with self.assertRaises(InterruptedError):
+            plan.classify(span, zero, span, zero)
+
+    def test_axis_reuse_does_not_extend_equality_grammar(self):
+        a, b = "sin(x)+cos(y)", "cos(x)+sin(y)"
+        for source in (
+            f"{a}=cos(x)+y", f"{a}=x+sin(y)", f"{a}=cos(x+y)+sin(y)",
+            f"{a}={b};x>0", f"{a}={b} or y=0", f"{a}>{b}",
+            f"{a}=({b})/x", f"sqrt({a})={b}", f"floor({a})={b}",
+            "sin(x)+cos(x)=sin(y)+cos(y)", f"{a}=sin(y)+cos(x^3)",
+        ):
+            self.assertIsNone(self.compile(source), source)
+
+    def test_signed_exclusion_rejects_a_spurious_reflected_root(self):
+        a = "sin(x)+cos(y)-1"
+        b = "sin(2*x)+cos(2*y)-1"
+        x, y = self.box(-0.00005, 0.00012), self.point(0.01)
+        # A-B is strictly positive, while A+B changes sign.
+        for source in (f"abs({a})={b}", f"{b}=abs({a})"):
+            plan = self.compile(source)
+            self.assertIsNotNone(plan.exclusion)
+            left, right = plan.bounds(x, y)
+            self.assertLessEqual(left.lo, right.hi)
+            self.assertLessEqual(right.lo, left.hi)
+            self.assertEqual(plan.classify(x, y, x, y), Ternary.ABSENT)
+        both = self.compile(f"abs({a})=abs({b})")
+        self.assertFalse(both._separated(x, y))
+        self.assertEqual(both.classify(x, y, x, y), Ternary.PRESENT)
+
+    def test_extremum_requires_strict_separation_over_outer_rectangle(self):
+        plan = self.compile("abs(sin(x)-cos(y))=abs(sin(y)-cos(x))")
+        x = self.box(0.02, 0.03)
+        y = self.box(0.01, 0.01999)
+        # sin(t)+cos(t) is increasing here. Independent ranges overlap.
+        left, right = plan.bounds(x, y)
+        self.assertLessEqual(left.lo, right.hi)
+        self.assertLessEqual(right.lo, left.hi)
+        self.assertEqual(plan.classify(x, y, x, y), Ternary.ABSENT)
+        touch = self.box(0.01, 0.02)
+        self.assertFalse(plan._separated(x, touch))
+        self.assertEqual(plan.classify(x, touch, x, y), Ternary.UNDECIDED)
+
+    def test_contained_origin_and_nonmonotone_contact(self):
+        plan = self.compile("abs(sin(x)+cos(y)-1)=cos(x)+sin(y)-1")
+        x, y = self.box(-0.004, 0.004), self.point(0)
+        self.assertEqual(plan.classify(x, y, x, y), Ternary.PRESENT)
+        for wx in (None, self.ops.empty(), self.box(0.002, 0.004)):
+            self.assertEqual(plan.classify(x, y, wx, y), Ternary.UNDECIDED)
+        self.assertFalse(plan._separated(x, y))
+        # A nested absolute value is outside the smooth derivative grammar.
+        plan = self.compile("abs(sin(abs(x))+cos(y))=cos(x)+sin(y)")
+        self.assertIsNone(plan.exclusion)

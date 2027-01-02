@@ -10,7 +10,7 @@ from collections.abc import Callable
 from functools import lru_cache
 
 from ..evaluation.context import _IntervalOps
-from ..formulas.model import _Formula, _exact_decimal_fraction, _expression_cache_key
+from ..formulas.model import _Formula, _call_operand, _exact_decimal_fraction, _expression_cache_key
 from ..intervals.core import _fraction_interval
 from ..intervals.kernel import _CInterval
 from ..intervals.logic import Ternary
@@ -18,7 +18,10 @@ from .floor_phases import _FloorPhases, _floor_phases
 from .pattern import _match
 from .separable_inequality import _separable_inequality
 from .polar_products import _PolarProduct, _polar_product
-from .monotonic import _monotonic_expression_plan, _monotonic_upper_bound
+from .monotonic import (
+    _monotonic_evaluate, _monotonic_expression_plan, _monotonic_extremum_bound,
+    _monotonic_upper_bound,
+)
 
 
 class _Decline(Exception):
@@ -79,7 +82,9 @@ def _shared_comparison(
             rel.left, rel.right, ops, require_shared=not _paired_phases(rel.left, rel.right),
             equality=True,
         )
-        return _ContinuousEquality(ops, pair.bounds) if pair is not None else None
+        if pair is None:
+            return None
+        return _ContinuousEquality(ops, pair.bounds, exclusion=pair.exclusion)
     if rel.operator not in (">", "<"):
         return None
     left, right = (rel.left, rel.right) if rel.operator == ">" else (rel.right, rel.left)
@@ -206,6 +211,7 @@ def _compile_pair(
         else:
             unary["atan"] = ops.atan
     shared = False
+    axis_trig = {1: 0, 2: 0}
     powered = trig_extremum = False
 
     def visit(node: ast.expr) -> int:
@@ -260,6 +266,8 @@ def _compile_pair(
                 u = visit(node.args[0])
                 dep = dependencies[u]
                 fn = unary[name]
+                if equality and dep in axis_trig and name in ("sin", "cos"):
+                    axis_trig[dep] += 1
                 arg = node.args[0]
                 if (
                     name in ("sin", "cos") and isinstance(arg, ast.Call)
@@ -328,13 +336,37 @@ def _compile_pair(
         return None
     if equality and any(dependencies[i] != 3 for i in roots):
         return None
+    # Tupper §4.5. Distinct single-axis functions share work across
+    # adjacent boxes even when no call repeats within the equation.
+    exclusion = None
+    if equality and min(axis_trig.values()) >= 2 and require_shared and not shared:
+        shared = True
+        exclusion = _absolute_exclusion(left, right)
     if (require_shared and not shared) or 1 not in dependencies or 2 not in dependencies:
         return None
     x, y = (dependencies.index(k) for k in (1, 2))
     upper = ()
     if require_shared and dependencies[roots[1]] == 0:
         upper = _upper_plans(left)
-    return _SharedComparison(ops, initial, x, y, groups, roots, upper)
+    return _SharedComparison(ops, initial, x, y, groups, roots, upper, exclusion)
+
+
+def _absolute_exclusion(left: ast.expr, right: ast.expr):
+    """Compile smooth residuals without differentiating through a cusp."""
+    a = _call_operand(left, "abs")
+    b = _call_operand(right, "abs")
+    if a is None and b is None:
+        return None
+    single = a is None or b is None
+    if a is None:
+        a, b = b, left
+    elif b is None:
+        b = right
+    plan = _monotonic_expression_plan(
+        (ast.BinOp(a, ast.Sub(), b), ast.BinOp(ast.UnaryOp(ast.USub(), a), ast.Sub(), b)),
+        allow_division=False,
+    )
+    return (plan, single) if plan is not None else None
 
 
 def _upper_plans(left: ast.expr):
@@ -362,7 +394,8 @@ def _run(data: list[_CInterval], steps: list[_Step]) -> None:
 
 
 class _SharedComparison:
-    def __init__(self, ops, initial, x_slot, y_slot, groups, roots, upper):
+    def __init__(self, ops, initial, x_slot, y_slot, groups, roots, upper, exclusion):
+        self.exclusion = exclusion
         self.ops = ops
         self.upper = upper
         self.threshold = initial[roots[1]].lo if upper else None
@@ -448,7 +481,8 @@ class _SharedComparison:
 class _ContinuousEquality:
     """Tupper §§4.2.4–6. Only a contained chord can certify a crossing."""
 
-    def __init__(self, ops, bounds, width: _CInterval | None = None):
+    def __init__(self, ops, bounds, width: _CInterval | None = None, *, exclusion=None):
+        self.exclusion = exclusion
         self.width = width
         self.ops = ops
         self.bounds = bounds
@@ -500,9 +534,45 @@ class _ContinuousEquality:
                     if sign == 0 or (first is not None and first != sign):
                         return Ternary.PRESENT
                     first = sign
+            if self.exclusion is not None:
+                if wx.lo <= 0 <= wx.hi and wy.lo <= 0 <= wy.hi and self.sign(0, 0) == 0:
+                    return Ternary.PRESENT
+                if max(x.hi - x.lo, y.hi - y.lo) <= 1 / 64 and self._separated(x, y):
+                    return Ternary.ABSENT
             return Ternary.UNDECIDED
         except _Decline:
             return None
+
+    def _separated(self, x: _CInterval, y: _CInterval) -> bool:
+        # Tupper §§3.2.10–12, 4.8.4. With two absolute values both
+        # smooth residuals must miss zero. With one, |A|-B is their
+        # maximum, so one strictly positive lower bound also suffices.
+        plan, single = self.exclusion
+        self.ops.cooperate()
+        values = _monotonic_evaluate(plan, x, y, self.ops)
+        if values is None:
+            return False
+        separated = True
+        for i, (value, _, _) in enumerate(values):
+            lo, hi = value.lo, value.hi
+            if lo <= 0 <= hi:
+                self.ops.cooperate()
+                # Try the closer endpoint first. Only a strict outward
+                # bound can settle a branch, regardless of this choice.
+                upper = hi < -lo
+                bound = _monotonic_extremum_bound(
+                    plan, x, y, self.ops, values, index=i,
+                    upper=upper, stop_outside_zero=True,
+                )
+                if upper:
+                    hi = bound
+                else:
+                    lo = bound
+            if single and lo > 0:
+                return True
+            if lo <= 0 <= hi:
+                separated = False
+        return separated
 
 
 def _radial_rank(formula: _Formula, ops: _IntervalOps) -> _RadialRank | None:
