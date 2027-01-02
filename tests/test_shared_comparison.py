@@ -708,3 +708,49 @@ class ComparisonTests(unittest.TestCase):
         # A nested absolute value is outside the smooth derivative grammar.
         plan = self.compile("abs(sin(abs(x))+cos(y))=cos(x)+sin(y)")
         self.assertIsNone(plan.exclusion)
+
+    def test_floor_equality_keeps_an_integer_cut_closed_on_the_right_piece(self):
+        a, b = "floor(sin(x+sin(y)))", "floor(sin(y+sin(x)+1))"
+        zero = self.point(0)
+        edge = self.box(-0.125, 0)
+        for source in (f"{a}={b}", f"{b}={a}"):
+            plan = self.compile(source)
+            self.assertNotIsInstance(plan, _ContinuousEquality)
+            self.assertEqual(plan.classify(edge, zero), Ternary.UNDECIDED)
+            self.assertEqual(plan.classify(edge, zero, zero, zero), Ternary.PRESENT)
+            for inner in (self.ops.empty(), self.box(-1, 1), self.point(-0.125)):
+                self.assertEqual(plan.classify(edge, zero, inner, zero), Ternary.UNDECIDED)
+            self.assertEqual(plan.classify(self.box(-0.125, -0.01), zero), Ternary.ABSENT)
+            self.assertEqual(plan.classify(self.box(0.01, 0.125), zero), Ternary.PRESENT)
+
+    def test_floor_equality_retains_the_isolated_maximum(self):
+        zero = self.point(0)
+        a, b = "floor(cos(x+sin(y)))", "floor(sin(y+sin(x)))"
+        plan = self.compile(f"{a}={b}")
+        self.assertEqual(plan.classify(zero, zero), Ternary.ABSENT)
+        self.assertEqual(plan.classify(self.point(0.125), zero), Ternary.PRESENT)
+        edge = self.box(0, 0.125)
+        self.assertEqual(plan.classify(edge, zero, zero, zero), Ternary.UNDECIDED)
+        both = self.compile(f"{a}=floor(cos(y+sin(x)))")
+        self.assertEqual(both.classify(zero, zero), Ternary.PRESENT)
+        self.assertEqual(both.classify(edge, zero), Ternary.UNDECIDED)
+        self.ops._cooperative_control = Mock(side_effect=[None, InterruptedError])
+        with self.assertRaises(InterruptedError):
+            both.classify(edge, zero, edge, zero)
+
+    def test_floor_equality_requires_two_total_mixed_periodic_operands(self):
+        a, b = "floor(sin(x+sin(y)))", "floor(cos(y+cos(x)))"
+        for source in (
+            f"{a}={a}", f"{a}={b};x>0", f"{a}={b} or x=0", f"{a}<{b}",
+            f"{a}=floor(cos(y+cos(x)/y))", f"{a}=floor(cos(sqrt(y)+cos(x)))",
+            f"{a}=floor(cos(y+floor(cos(x))))", f"{a}=floor(y+cos(x))",
+            f"{a}=floor(cos(x))", f"{a}=floor(cos(x+y))", f"{a}=sin(y+sin(x))",
+        ):
+            self.assertIsNone(self.compile(source), source)
+
+    def test_floor_equality_does_not_interpolate_across_a_jump(self):
+        a, b = "floor(sin(x+sin(y)))", "floor(sin(y-sin(x)))"
+        plan = self.compile(f"{a}={b}")
+        edge, zero = self.box(-0.125, 0.125), self.point(0)
+        self.assertEqual(plan.classify(edge, zero, edge, zero), Ternary.UNDECIDED)
+        self.assertEqual(plan.classify(edge, zero, zero, zero), Ternary.PRESENT)

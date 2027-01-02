@@ -78,6 +78,17 @@ def _shared_comparison(
         if (rel.abs_identity_argument() is not None
                 or _expression_cache_key(rel.left) == _expression_cache_key(rel.right)):
             return None
+        a, b = _call_operand(rel.left, "floor"), _call_operand(rel.right, "floor")
+        if a is not None and b is not None:
+            # Keep discontinuous equations out of the chord proof.
+            if not all(
+                _call_operand(t, "sin") is not None or _call_operand(t, "cos") is not None
+                for t in (a, b)
+            ):
+                return None
+            return _compile_pair(
+                a, b, ops, require_shared=False, equality=True, floor_equality=True,
+            )
         pair = _compile_pair(
             rel.left, rel.right, ops, require_shared=not _paired_phases(rel.left, rel.right),
             equality=True,
@@ -185,7 +196,7 @@ def _paired_phases(left: ast.expr, right: ast.expr) -> bool:
 
 def _compile_pair(
     left: ast.expr, right: ast.expr, ops: _IntervalOps, *, require_shared: bool,
-    equality: bool = False, separable: bool = False,
+    equality: bool = False, separable: bool = False, floor_equality: bool = False,
     thresholds: tuple[ast.expr, ast.expr] | None = None,
 ) -> _SharedComparison | None:
     expressions = (left, right, *(thresholds or ()))
@@ -334,6 +345,8 @@ def _compile_pair(
         equality or separable or thresholds is not None or (require_shared and trig_extremum)
     ):
         return None
+    if floor_equality and not all(axis_trig.values()):
+        return None
     if equality and any(dependencies[i] != 3 for i in roots):
         return None
     # Tupper §4.5. Distinct single-axis functions share work across
@@ -348,7 +361,7 @@ def _compile_pair(
     upper = ()
     if require_shared and dependencies[roots[1]] == 0:
         upper = _upper_plans(left)
-    return _SharedComparison(ops, initial, x, y, groups, roots, upper, exclusion)
+    return _SharedComparison(ops, initial, x, y, groups, roots, upper, exclusion, floor_equality)
 
 
 def _absolute_exclusion(left: ast.expr, right: ast.expr):
@@ -394,7 +407,7 @@ def _run(data: list[_CInterval], steps: list[_Step]) -> None:
 
 
 class _SharedComparison:
-    def __init__(self, ops, initial, x_slot, y_slot, groups, roots, upper, exclusion):
+    def __init__(self, ops, initial, x_slot, y_slot, groups, roots, upper, exclusion, floor_equality):
         self.exclusion = exclusion
         self.ops = ops
         self.upper = upper
@@ -434,6 +447,16 @@ class _SharedComparison:
 
         def cover(x, y):
             a, b = bounds(x, y)
+            if floor_equality:
+                # Tupper §§3.2.13, 3.2.19. Keep the closed upper
+                # endpoint, including an isolated trigonometric peak.
+                lo, hi = math.floor(a.lo), math.floor(a.hi)
+                low, high = math.floor(b.lo), math.floor(b.hi)
+                if hi < low or high < lo:
+                    return Ternary.ABSENT
+                if lo == hi == low == high:
+                    return Ternary.PRESENT
+                return Ternary.UNDECIDED
             if a.hi <= b.lo:
                 return Ternary.ABSENT
             if a.lo > b.hi:
